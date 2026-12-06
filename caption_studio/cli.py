@@ -181,6 +181,12 @@ def main(argv: List[str]) -> int:
             log.write(text + "\n")
             log.flush()
 
+    from .licensing import LIC
+    st = LIC.status()
+    if not st.allowed:
+        say(st.message + " Open SI Caption Studio to register.")
+        return 3
+
     try:
         files = _collect(a.inputs)
         if not files:

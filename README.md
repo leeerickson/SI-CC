@@ -27,6 +27,12 @@ The app looks for a new version when it starts and shows an **Update** button in
 **Settings > Check for updates** does the same on request, then downloads the new version
 and restarts. Settings also updates FFmpeg and downloads Whisper models.
 
+## Trial and registration
+
+The app runs as a full 30-day trial. After that it needs a registration code, which is tied to your email
+address (not to one computer) and works offline. Get one from the
+[registration page](https://streamingidiot.com/register-your-software/), then use **Register** in the header.
+
 ## What it does
 
 - **Transcribe** any video or audio file FFmpeg can read. Word-level timing starts each

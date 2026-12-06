@@ -23,6 +23,8 @@ from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine,
                project, theme, timeline)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
                    parse_rules, reflow, replace_text, shift)
+from .licensing import LIC
+from .silicense_qt import LicenseDialog, enforce
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -653,7 +655,27 @@ class MainWindow(QMainWindow):
         b = QPushButton("Settings")
         b.clicked.connect(self.open_settings)
         lay.addWidget(b)
+        self.btn_register = QPushButton()
+        self.btn_register.clicked.connect(self.open_register)
+        lay.addWidget(self.btn_register)
+        self.update_register_button()
         return bar
+
+    # ------------------------------------------------------------ registration
+
+    def update_register_button(self):
+        st = LIC.status()
+        if st.licensed:
+            self.btn_register.setText("Registered")
+        elif st.state == "trial":
+            self.btn_register.setText(f"Register ({st.days_left} day{'s' if st.days_left != 1 else ''} left)")
+        else:
+            self.btn_register.setText("Register…")
+        self.btn_register.setToolTip(st.message)
+
+    def open_register(self):
+        LicenseDialog(LIC, APP_NAME, self).exec()
+        self.update_register_button()
 
     # ------------------------------------------------------------ app updates
 
@@ -2104,6 +2126,8 @@ def main():
     app.setWindowIcon(theme.app_icon())
     app.setStyle("Fusion")
     apply_theme(app)
+    if enforce(LIC, APP_NAME) is None:      # trial over and not registered
+        sys.exit(0)
     win = MainWindow()
     win.show()
     QTimer.singleShot(4000, win.check_for_update)

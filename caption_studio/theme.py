@@ -88,6 +88,9 @@ QPushButton#Primary {{ background: {primary}; border: none; color: #2a0f2a; font
                        font-size: 14px; padding: 9px 14px; border-radius: 17px; }}
 QPushButton#Primary:hover {{ background: {primary_hover}; }}
 QPushButton#Primary:disabled {{ background: #3a3560; color: #7d7fa8; }}
+LicenseDialog QPushButton:default, RequestDialog QPushButton:default {{
+    background: {primary}; border: none; color: #2a0f2a; font-weight: 600; }}
+LicenseDialog QPushButton:default:hover, RequestDialog QPushButton:default:hover {{ background: {primary_hover}; }}
 QPushButton#Drop {{ background: {GLASS}; border: 1px dashed rgba(255,255,255,0.25); border-radius: 12px;
                     padding: 9px 10px; color: {MUTED}; }}
 QPushButton#Drop:hover {{ border-color: {PINK}; color: {TEXT}; }}
