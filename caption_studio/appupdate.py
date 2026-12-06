@@ -21,7 +21,7 @@ from typing import Optional, Tuple
 
 from . import __version__, downloader, engine
 
-REPO = "leeerickson/SI-Caption-Studio"
+REPO = "leeerickson/SI-CC"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 EXE_NAME = "SI Caption Studio.exe"

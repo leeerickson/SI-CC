@@ -8,7 +8,7 @@ real CEA-608/708 closed captions embedded in the video stream.
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/leeerickson/SI-Caption-Studio/releases/latest):
+Get the latest version from the [Releases page](https://github.com/leeerickson/SI-CC/releases/latest):
 
 | File | Use it when |
 |---|---|

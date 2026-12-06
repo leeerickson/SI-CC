@@ -67,7 +67,7 @@ ggml-*.bin file beside the exe). Downloads and settings are kept in
 %LOCALAPPDATA%\SI Caption Studio.
 
 Updates: Settings > Check for updates.
-https://github.com/leeerickson/SI-Caption-Studio
+https://github.com/leeerickson/SI-CC
 "@
 $zip = Join-Path $OutDir "SI-Caption-Studio-$version-Portable.zip"
 if (Test-Path $zip) { Remove-Item $zip }
@@ -89,6 +89,6 @@ if ($Publish) {
     if (-not $gh) { $gh = "$env:ProgramFiles\GitHub CLI\gh.exe" }
     if (-not $Notes) { $Notes = "SI Caption Studio $version" }
     Write-Host "Publishing v$version..."
-    & $gh release create "v$version" $setup $zip --repo leeerickson/SI-Caption-Studio --title "SI Caption Studio $version" --notes $Notes
+    & $gh release create "v$version" $setup $zip --repo leeerickson/SI-CC --title "SI Caption Studio $version" --notes $Notes
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed (signed in? run: gh auth login)" }
 }
