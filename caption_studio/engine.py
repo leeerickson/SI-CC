@@ -68,6 +68,8 @@ class Capabilities:
     path: str = ""
     version: str = ""
     whisper: bool = False
+    whisper_words: bool = False         # the filter has max_len (word-level timing)
+    whisper_translate: bool = False     # the filter can translate to English
     encoders: List[str] = field(default_factory=list)
 
     @property
@@ -94,6 +96,10 @@ def capabilities(ffmpeg: str) -> Capabilities:
         return caps
     caps.version = m.group(1)
     caps.whisper = bool(re.search(r"^\s*\S+\s+whisper\s", _run_text([ffmpeg, "-hide_banner", "-filters"]), re.M))
+    if caps.whisper:
+        opts = _run_text([ffmpeg, "-hide_banner", "-h", "filter=whisper"])
+        caps.whisper_words = bool(re.search(r"^\s+max_len\s", opts, re.M))
+        caps.whisper_translate = bool(re.search(r"^\s+translate\s", opts, re.M))
     enc = _run_text([ffmpeg, "-hide_banner", "-encoders"])
     caps.encoders = [e for e in ("h264_nvenc", "hevc_nvenc", "libx264", "libx265", "h264_qsv", "h264_amf")
                      if re.search(rf"^\s*V\S*\s+{e}\s", enc, re.M)]
@@ -267,6 +273,8 @@ class WhisperOptions:
     queue: int = 20             # seconds of audio handed to Whisper at a time
     use_gpu: bool = True
     vad_model: str = ""
+    word_timing: bool = False   # one cue per word (needs FFmpeg 9 or newer)
+    translate: bool = False     # translate the speech to English
 
 
 def transcribe(job: Job, ffmpeg: str, media: MediaInfo, opt: WhisperOptions,
@@ -286,6 +294,10 @@ def transcribe(job: Job, ffmpeg: str, media: MediaInfo, opt: WhisperOptions,
         ]
         if opt.vad_model and os.path.isfile(opt.vad_model):
             args.append(f"vad_model={_filter_escape(opt.vad_model)}")
+        if opt.word_timing:
+            args.append("max_len=1")
+        if opt.translate:
+            args.append("translate=1")
         cmd = [ffmpeg, "-y", "-i", media.path, "-vn", "-map", "0:a:0",
                "-af", "whisper=" + ":".join(args), "-f", "null", "-"]
         seen = [0]
@@ -325,6 +337,7 @@ class VideoOptions:
     quality: int = 20
     position: str = "bottom"
     align: str = "center"
+    mode: str = "popon"             # popon | rollup2 | rollup3 (608/708 only)
     style: formats.AssStyle = field(default_factory=formats.AssStyle)
 
 
@@ -394,7 +407,7 @@ def _inject_and_mux(job: Job, ffmpeg: str, video: str, source: MediaInfo, cues: 
     deltas = [pts[order[i + 1]] - pts[order[i]] for i in range(len(order) - 1)]
     frame_dur = Fraction(int(median(deltas)) if deltas else 1) * tb or Fraction(1001, 30000)
     fps = 1 / frame_dur
-    builder = cea708.CcDataBuilder(cues, fps, opt.position, opt.align, opt.with_708)
+    builder = cea708.CcDataBuilder(cues, fps, opt.position, opt.align, opt.with_708, opt.mode)
     cc: List[bytes] = [b""] * len(pts)
     for rank, idx in enumerate(order):
         start = max(Fraction(0), pts[idx] * tb)
@@ -480,7 +493,9 @@ def make_video(job: Job, ffmpeg: str, source: MediaInfo, cues: List[Cue], opt: V
         vf: List[str] = []
         if opt.burn_in:
             with open(os.path.join(work, "burn.ass"), "w", encoding="utf-8") as fh:
-                fh.write(formats.to_ass(cues, formats.ExportContext(position=opt.position), opt.style))
+                from dataclasses import replace as _replace
+                fh.write(formats.to_ass(cues, formats.ExportContext(position=opt.position),
+                                        _replace(opt.style, position=opt.position)))
             vf = ["-vf", "subtitles=burn.ass"]
 
         if opt.sei:

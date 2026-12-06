@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, List
+from typing import Iterable, List, Optional, Tuple
 
 
 @dataclass
@@ -11,6 +11,7 @@ class Cue:
     start: float          # seconds
     end: float            # seconds
     text: str             # one or more lines separated by "\n"
+    position: str = ""    # "" = the project default, or "top" / "bottom"
 
     @property
     def lines(self) -> List[str]:
@@ -184,13 +185,17 @@ def _chunk_words(words: List[str], opt: ReflowOptions) -> List[List[str]]:
     return [c for c in chunks if c]
 
 
-def reflow(cues: Iterable[Cue], opt: ReflowOptions) -> List[Cue]:
+def reflow(cues: Iterable[Cue], opt: ReflowOptions, words: bool = False) -> List[Cue]:
     """Re-segment cues into broadcast-sized captions.
+
+    With ``words`` the input is word-level (see ``reflow_words``).
 
     Long Whisper segments are split into captions of at most ``max_lines`` x
     ``max_chars``; each piece gets a share of the segment's time in proportion
     to its length.
     """
+    if words:
+        return reflow_words(cues, opt)
     out: List[Cue] = []
     for cue in sorted(cues, key=lambda c: c.start):
         text = " ".join(cue.text.split())
@@ -232,5 +237,202 @@ def shift(cues: Iterable[Cue], offset: float) -> List[Cue]:
         s, e = c.start + offset, c.end + offset
         if e <= 0:
             continue
-        out.append(Cue(max(0.0, s), e, c.text))
+        out.append(Cue(max(0.0, s), e, c.text, c.position))
     return out
+
+
+# ---------------------------------------------------------------- word timing
+
+_PAUSE = 0.7            # a silence this long starts a new caption
+_LINGER = 0.35          # captions stay up this long after the last word
+
+
+def _is_music(text: str) -> bool:
+    return bool(_MUSIC_ONLY.match(text))
+
+
+def reflow_words(words: Iterable[Cue], opt: ReflowOptions) -> List[Cue]:
+    """Build captions from word-level cues (one word each).
+
+    Each caption starts when its first word is spoken and ends shortly after
+    its last word, so captions follow the speech instead of sharing out a long
+    segment's time by text length.
+    """
+    # Whisper stretches the last word of a block to the end of the block:
+    # a spoken word cannot plausibly last that long, so trim it.
+    cleaned: List[Cue] = []
+    for w in sorted(words, key=lambda c: c.start):
+        text = " ".join(w.text.split())
+        if not text:
+            continue
+        if _is_music(text):
+            if opt.strip_music:
+                continue
+            cleaned.append(Cue(w.start, w.end, text))
+            continue
+        limit = 0.35 + 0.09 * len(text)
+        cleaned.append(Cue(w.start, min(w.end, w.start + limit), text.upper() if opt.uppercase else text))
+
+    out: List[Cue] = []
+    cur: List[Cue] = []
+
+    def flush():
+        if cur:
+            lines = _balance(wrap_words([w.text for w in cur], opt.max_chars), opt.max_chars)
+            out.append(Cue(cur[0].start, cur[-1].end, "\n".join(lines)))
+            cur.clear()
+
+    room = opt.max_chars * opt.max_lines
+    for w in cleaned:
+        if _is_music(w.text):
+            flush()
+            out.append(Cue(w.start, min(w.end, w.start + opt.max_duration), w.text))
+            continue
+        if cur:
+            trial = wrap_words([x.text for x in cur] + [w.text], opt.max_chars)
+            filled = sum(len(x.text) + 1 for x in cur)
+            last = cur[-1].text
+            if (len(trial) > opt.max_lines
+                    or w.start - cur[-1].end > _PAUSE
+                    or w.end - cur[0].start > opt.max_duration
+                    or (last[-1:] in ".!?" and filled >= room * 0.5)
+                    or (last[-1:] in ",;:" and filled >= room * 0.8)):
+                flush()
+        cur.append(w)
+    flush()
+
+    for i, c in enumerate(out):                      # let each caption linger a moment
+        nxt = out[i + 1].start if i + 1 < len(out) else None
+        end = c.end + _LINGER
+        c.end = min(end, nxt) if nxt is not None and nxt > c.start else end
+    return fix_timing(out, opt)
+
+
+# ---------------------------------------------------------------- word list
+
+Rule = Tuple[str, str]          # (find, replace)
+
+
+def parse_rules(text: str) -> List[Rule]:
+    """One rule per line: ``find => replace``.  Lines starting with # are notes."""
+    rules = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=>" not in line:
+            continue
+        a, _, b = line.partition("=>")
+        if a.strip():
+            rules.append((a.strip(), b.strip()))
+    return rules
+
+
+def _rule_pattern(find: str) -> "re.Pattern":
+    words = [re.escape(w) for w in find.split()]
+    body = r"\s+".join(words)
+    left = r"(?<![\w])" if find[:1].isalnum() else ""
+    right = r"(?![\w])" if find[-1:].isalnum() else ""
+    return re.compile(left + body + right, re.I)
+
+
+def replace_text(text: str, rules: List[Rule]) -> str:
+    """Apply the word list to one caption (whole words, any letter case)."""
+    for find, repl in rules:
+        text = _rule_pattern(find).sub(lambda m: repl, text)
+    return text
+
+
+def apply_rules(cues: List[Cue], rules: List[Rule], words: bool = False) -> List[Cue]:
+    """Apply the word list to a transcript.  With ``words`` each cue is a single
+    word, so a phrase that matches across several of them is merged into one."""
+    if not rules:
+        return cues
+    if not words:
+        out = []
+        for c in cues:
+            text = replace_text(c.text, rules)
+            if text.strip():
+                out.append(Cue(c.start, c.end, text, c.position))
+        return out
+    cues = list(cues)
+    for find, repl in rules:
+        pat = _rule_pattern(find)
+        spans, pos = [], 0
+        for c in cues:                                # character span of every word
+            spans.append((pos, pos + len(c.text)))
+            pos += len(c.text) + 1
+        joined = " ".join(c.text for c in cues)
+        out: List[Cue] = []
+        i = 0
+        last = 0
+        for m in pat.finditer(joined):
+            if m.start() < last:
+                continue
+            first = next(k for k, (a, b) in enumerate(spans) if b > m.start())
+            final = next(k for k, (a, b) in enumerate(spans) if b >= m.end())
+            out.extend(cues[i:first])
+            a0, b1 = spans[first][0], spans[final][1]
+            text = joined[a0:m.start()] + repl + joined[m.end():b1]
+            if text.strip():
+                out.append(Cue(cues[first].start, cues[final].end, text.strip()))
+            i = final + 1
+            last = b1
+        out.extend(cues[i:])
+        cues = out
+    return cues
+
+
+# ---------------------------------------------------------------- checking
+
+@dataclass
+class CheckOptions:
+    max_cps: float = 20.0         # characters per second
+    max_chars: int = 32
+    max_lines: int = 2
+    min_duration: float = 0.7
+    max_duration: float = 8.0
+    min_gap_frames: int = 0       # 0 = do not check
+    fps: float = 29.97
+    check_608: bool = True        # flag characters CEA-608 cannot show
+
+
+@dataclass
+class Issue:
+    index: int                    # caption number, from 0
+    kind: str
+    message: str
+
+
+def check(cues: List[Cue], opt: CheckOptions) -> List[Issue]:
+    """Find captions that break common delivery rules."""
+    from . import cea608
+    issues: List[Issue] = []
+    for i, c in enumerate(cues):
+        lines = c.lines
+        chars = sum(len(l) for l in lines)
+        if not chars:
+            issues.append(Issue(i, "empty", "No text"))
+            continue
+        if c.duration > 0 and chars / c.duration > opt.max_cps and not _is_music(c.text):
+            issues.append(Issue(i, "speed", f"Reads at {chars / c.duration:.0f} characters per second "
+                                                f"(limit {opt.max_cps:g})"))
+        longest = max(len(l) for l in lines)
+        if longest > opt.max_chars:
+            issues.append(Issue(i, "width", f"A line has {longest} characters (limit {opt.max_chars})"))
+        if len(lines) > opt.max_lines:
+            issues.append(Issue(i, "lines", f"{len(lines)} lines (limit {opt.max_lines})"))
+        if c.duration < opt.min_duration - 1e-6:
+            issues.append(Issue(i, "short", f"On screen for {c.duration:.2f} s (minimum {opt.min_duration:g})"))
+        if c.duration > opt.max_duration + 1e-6:
+            issues.append(Issue(i, "long", f"On screen for {c.duration:.1f} s (maximum {opt.max_duration:g})"))
+        if i + 1 < len(cues):
+            gap = cues[i + 1].start - c.end
+            if gap < -0.001:
+                issues.append(Issue(i, "overlap", f"Overlaps the next caption by {-gap:.2f} s"))
+            elif opt.min_gap_frames and 0.001 < gap < opt.min_gap_frames / opt.fps - 0.001:
+                issues.append(Issue(i, "gap", f"Only {gap * opt.fps:.0f} frame(s) before the next caption "
+                                              f"(minimum {opt.min_gap_frames})"))
+        if opt.check_608:
+            bad = sorted({ch for ch in c.text if ch not in "\n" and "?" in cea608.normalize_text(ch) and ch != "?"})
+            if bad:
+                issues.append(Issue(i, "chars", "CEA-608 cannot show: " + " ".join(bad)))
+    return issues

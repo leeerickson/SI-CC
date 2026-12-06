@@ -19,6 +19,7 @@ class ExportContext:
     position: str = "bottom"        # bottom | top
     align: str = "center"           # center | left
     title: str = ""
+    mode: str = "popon"             # popon | rollup2 | rollup3 (SCC and MCC only)
 
 
 def _ts(t: float, sep: str = ",", hours: bool = True) -> str:
@@ -40,8 +41,8 @@ def to_srt(cues: List[Cue], ctx: ExportContext) -> str:
 
 def to_vtt(cues: List[Cue], ctx: ExportContext) -> str:
     out = ["WEBVTT", ""]
-    line = " line:10%" if ctx.position == "top" else ""
     for i, c in enumerate(cues, 1):
+        line = " line:10%" if (c.position or ctx.position) == "top" else ""
         out.append(f"{i}\n{_ts(c.start, '.')} --> {_ts(c.end, '.')}{line}\n{html.escape(c.text, quote=False)}\n")
     return "\n".join(out)
 
@@ -68,7 +69,7 @@ def to_txt(cues: List[Cue], ctx: ExportContext) -> str:
 
 
 def to_ttml(cues: List[Cue], ctx: ExportContext) -> str:
-    origin = "10% 10%" if ctx.position == "top" else "10% 80%"
+    top, bottom = "10% 10%", "10% 80%"
     out = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="en">',
@@ -78,8 +79,10 @@ def to_ttml(cues: List[Cue], ctx: ExportContext) -> str:
         'tts:color="white" tts:backgroundColor="black" tts:textAlign="center"/>',
         "    </styling>",
         "    <layout>",
-        f'      <region xml:id="r1" tts:origin="{origin}" tts:extent="80% 10%" '
+        f'      <region xml:id="r1" tts:origin="{bottom}" tts:extent="80% 10%" '
         'tts:displayAlign="after" tts:textAlign="center"/>',
+        f'      <region xml:id="r2" tts:origin="{top}" tts:extent="80% 10%" '
+        'tts:displayAlign="before" tts:textAlign="center"/>',
         "    </layout>",
         "  </head>",
         "  <body>",
@@ -87,8 +90,9 @@ def to_ttml(cues: List[Cue], ctx: ExportContext) -> str:
     ]
     for c in cues:
         body = "<br/>".join(html.escape(l, quote=False) for l in c.lines)
+        region = "r2" if (c.position or ctx.position) == "top" else "r1"
         out.append(f'      <p begin="{_ts(c.start, ".")}" end="{_ts(c.end, ".")}" '
-                   f'region="r1" style="s1">{body}</p>')
+                   f'region="{region}" style="s1">{body}</p>')
     out += ["    </div>", "  </body>", "</tt>", ""]
     return "\n".join(out)
 
@@ -149,12 +153,14 @@ def to_ass(cues: List[Cue], ctx: ExportContext, style: AssStyle | None = None) -
     ]
     for c in cues:
         text = "\\N".join(l.replace("{", "(").replace("}", ")") for l in c.lines)
+        if c.position and c.position != st.position:
+            text = ("{\\an8}" if c.position == "top" else "{\\an2}") + text
         out.append(f"Dialogue: 0,{_ass_ts(c.start)},{_ass_ts(c.end)},Default,,0,0,0,,{text}")
     return "\n".join(out) + "\n"
 
 
 def to_scc(cues: List[Cue], ctx: ExportContext) -> str:
-    return cea608.to_scc(cues, ctx.position, ctx.align)
+    return cea608.to_scc(cues, ctx.position, ctx.align, mode=ctx.mode)
 
 
 # ---------------------------------------------------------------- MCC
@@ -257,7 +263,7 @@ def to_mcc(cues: List[Cue], ctx: ExportContext) -> str:
     """MacCaption file carrying CEA-708 CDPs (with 608 compatibility bytes)."""
     rate = min(_MCC_RATES, key=lambda r: abs(r[0] - ctx.fps))
     fps, code, label, base, drop = rate
-    builder = cea708.CcDataBuilder(cues, fps, ctx.position, ctx.align, with_708=True)
+    builder = cea708.CcDataBuilder(cues, fps, ctx.position, ctx.align, with_708=True, mode=ctx.mode)
     last = max((c.end for c in cues), default=0.0)
     frames = max(ctx.frames, int(last * fps) + int(fps) + 1)
     now = datetime.datetime.now()

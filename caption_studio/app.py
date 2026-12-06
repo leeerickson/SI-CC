@@ -14,13 +14,15 @@ from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsScene, QGraphicsView, QGridLayout,
-    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import __version__, appupdate, cea708, downloader, engine, formats, theme
-from .cues import Cue, ReflowOptions, fix_timing, load_caption_file, reflow, shift
+from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine, formats, pipeline,
+               project, theme, timeline)
+from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
+                   parse_rules, reflow, replace_text, shift)
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -34,6 +36,7 @@ VERSION = __version__
 MEDIA_FILTER = ("Media files (*.mp4 *.mov *.mkv *.m4v *.avi *.webm *.ts *.mts *.m2ts *.mxf *.wmv "
                 "*.mp3 *.wav *.m4a *.aac *.flac *.ogg);;All files (*.*)")
 CAPTION_FILTER = "Caption files (*.srt *.vtt *.json);;All files (*.*)"
+MODES = [("Pop-on", "popon"), ("Roll-up, 2 rows", "rollup2"), ("Roll-up, 3 rows", "rollup3")]
 LANGUAGES = [
     ("Auto-detect", "auto"), ("English", "en"), ("Spanish", "es"), ("French", "fr"),
     ("German", "de"), ("Italian", "it"), ("Portuguese", "pt"), ("Dutch", "nl"),
@@ -75,13 +78,7 @@ def parse_time(s: str) -> Optional[float]:
     return max(0.0, t)
 
 
-def nominal_fps(fps: float) -> Fraction:
-    if not fps:
-        return Fraction(30000, 1001)
-    best = min(cea708._RATE_TABLE, key=lambda r: abs(float(r[0]) - fps))[0]
-    if abs(float(best) - fps) / fps < 0.01:
-        return best
-    return Fraction(fps).limit_denominator(1001)
+nominal_fps = pipeline.nominal_fps
 
 
 class Task(QThread):
@@ -573,6 +570,11 @@ class MainWindow(QMainWindow):
         self.task: Optional[Task] = None
         self.loading_editor = False
         self.new_release = None             # appupdate.Release when a newer version exists
+        self.raw_words = False              # raw_cues holds one word per cue
+        self.project_path = ""
+        self.saved_state = None             # what was last saved or exported, to spot unsaved work
+        self.peaks_task: Optional[Task] = None
+        self.check_dialog = None
         self.update_task: Optional[Task] = None
         self.burn_style = formats.AssStyle(
             font=self.settings.value("burn_font", "Arial"),
@@ -607,6 +609,10 @@ class MainWindow(QMainWindow):
         self.detect_tools()
         self.refresh_table()
         self.update_state()
+        self.saved_state = self.state_key()
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self.autosave_timer.start(20000)
 
     # ------------------------------------------------------------ building
 
@@ -627,6 +633,18 @@ class MainWindow(QMainWindow):
             chip.setFixedHeight(24)
         lay.addWidget(self.chip_ffmpeg)
         lay.addWidget(self.chip_whisper)
+        self.btn_project = QPushButton("Project")
+        menu = QMenu(self.btn_project)
+        menu.addAction("Open project…", self.open_project_dialog)
+        self.act_save = menu.addAction("Save project", self.save_project)
+        self.act_save_as = menu.addAction("Save project as…", lambda: self.save_project(ask=True))
+        self.btn_project.setMenu(menu)
+        self.btn_project.setToolTip("Save the captions and settings of this job to open again later (Ctrl+S)")
+        lay.addWidget(self.btn_project)
+        self.btn_batch = QPushButton("Batch…")
+        self.btn_batch.setToolTip("Transcribe and export many files unattended")
+        self.btn_batch.clicked.connect(self.open_batch)
+        lay.addWidget(self.btn_batch)
         self.btn_update = QPushButton("Update available")
         self.btn_update.setObjectName("Primary")
         self.btn_update.clicked.connect(self.open_settings)
@@ -655,8 +673,12 @@ class MainWindow(QMainWindow):
         self.update_task.finished_ok.connect(self.set_new_release)
         self.update_task.start()
 
+    def state_key(self):
+        return (self.media.path if self.media else "",
+                tuple((round(c.start, 3), round(c.end, 3), c.text, c.position) for c in self.cues))
+
     def unsaved_work(self) -> bool:
-        return bool(self.cues)
+        return bool(self.cues) and self.state_key() != self.saved_state
 
     def _side(self, widgets) -> QWidget:
         inner = QWidget()
@@ -727,6 +749,19 @@ class MainWindow(QMainWindow):
         l2.addLayout(f)
         self.chk_gpu = QCheckBox("Use GPU acceleration")
         l2.addWidget(self.chk_gpu)
+        self.chk_words = QCheckBox("Word-level timing")
+        self.chk_words.setToolTip("Each caption starts when its first word is spoken, instead of sharing\n"
+                                  "out a long passage's time by text length. Needs FFmpeg 9 or newer.")
+        l2.addWidget(self.chk_words)
+        self.chk_translate = QCheckBox("Translate to English")
+        self.chk_translate.setToolTip("Whisper writes English captions for speech in another language.\n"
+                                      "Transcribe once without and once with this to get both languages.")
+        l2.addWidget(self.chk_translate)
+        bw = QPushButton("Word list…")
+        bw.setObjectName("Tool")
+        bw.setToolTip("Names and terms to correct after every transcription")
+        bw.clicked.connect(self.edit_word_list)
+        l2.addWidget(bw)
         self.btn_transcribe = QPushButton("Transcribe")
         self.btn_transcribe.setObjectName("Primary")
         self.btn_transcribe.clicked.connect(self.start_transcribe)
@@ -757,6 +792,13 @@ class MainWindow(QMainWindow):
         f.addRow("Shortest caption", self.spn_min)
         f.addRow("Longest caption", self.spn_max)
         f.addRow("Position", self.cmb_pos)
+        self.cmb_mode = QComboBox()
+        for name, key in MODES:
+            self.cmb_mode.addItem(name, key)
+        self.cmb_mode.setToolTip("How CEA-608/708 captions appear (SCC, MCC and embedded captions).\n"
+                                 "Pop-on: whole captions appear at once - films and edited video.\n"
+                                 "Roll-up: lines scroll up as they arrive - news and live-style content.")
+        f.addRow("608/708 style", self.cmb_mode)
         l3.addLayout(f)
         self.chk_upper = QCheckBox("ALL CAPS")
         self.chk_music = QCheckBox("Remove music-only captions (♪)")
@@ -799,6 +841,13 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.slider, 1)
         bl.addWidget(self.lbl_dur)
         tl.addWidget(bar)
+        self.timeline = timeline.Timeline()
+        self.timeline.setToolTip("Click to move the playhead. Drag a caption to move it, or its edge to "
+                                 "retime it.\nScroll to move through time, Ctrl+scroll to zoom.")
+        self.timeline.seek.connect(lambda t: self.seek_ms(int(t * 1000)))
+        self.timeline.cueSelected.connect(self.timeline_selected)
+        self.timeline.cueChanged.connect(self.timeline_changed)
+        tl.addWidget(self.timeline)
         split.addWidget(top)
 
         bottom = QFrame()
@@ -826,6 +875,9 @@ class MainWindow(QMainWindow):
             tool("Split", "Split the caption at the text cursor", self.split_cue),
             tool("Merge", "Merge the caption with the next one", self.merge_cue),
             tool("Shift times…", "Move all captions earlier or later", self.shift_all),
+            tool("Replace…", "Find and replace text in all captions (Ctrl+H)", self.find_replace),
+            tool("Check…", "List captions that break delivery rules (reading rate, length, overlaps)",
+                 self.open_check),
         ]
         tb.addStretch()
         self.lbl_stats = QLabel("")
@@ -872,7 +924,7 @@ class MainWindow(QMainWindow):
         b2.setToolTip("Set the end to the current playback position")
         b2.clicked.connect(lambda: self.set_edge_to_playhead(False))
         self.ed_text = QPlainTextEdit()
-        self.ed_text.setFixedHeight(84)
+        self.ed_text.setFixedHeight(112)
         self.ed_text.setStyleSheet("font-family: Consolas; font-size: 14px;")
         self.ed_text.setPlaceholderText("Select a caption to edit it")
         self.ed_text.textChanged.connect(self.editor_text_changed)
@@ -884,8 +936,14 @@ class MainWindow(QMainWindow):
         el.addWidget(muted("End"), 1, 0)
         el.addWidget(self.ed_end, 1, 1)
         el.addWidget(b2, 1, 2)
-        el.addWidget(self.lbl_count, 2, 0, 1, 3)
-        el.addWidget(self.ed_text, 0, 3, 3, 1)
+        self.cmb_cue_pos = QComboBox()
+        for name, key in (("Default position", ""), ("Top", "top"), ("Bottom", "bottom")):
+            self.cmb_cue_pos.addItem(name, key)
+        self.cmb_cue_pos.setToolTip("Where this caption sits, e.g. Top to keep it off a lower-third graphic")
+        self.cmb_cue_pos.currentIndexChanged.connect(self.editor_position_changed)
+        el.addWidget(self.lbl_count, 3, 0, 1, 3)
+        el.addWidget(self.cmb_cue_pos, 2, 0, 1, 3)
+        el.addWidget(self.ed_text, 0, 3, 4, 1)
         el.setColumnStretch(3, 1)
         self.editor = ed
         bo.addWidget(ed)
@@ -995,6 +1053,8 @@ class MainWindow(QMainWindow):
     def _shortcuts(self):
         QShortcut(QKeySequence("Ctrl+O"), self, self.open_media_dialog)
         QShortcut(QKeySequence("Ctrl+E"), self, self.start_export)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.save_project)
+        QShortcut(QKeySequence("Ctrl+H"), self, self.find_replace)
         QShortcut(QKeySequence("Ctrl+Space"), self, self.toggle_play)
         d = QShortcut(QKeySequence(Qt.Key_Delete), self.table, self.delete_cues)
         d.setContext(Qt.WidgetShortcut)
@@ -1007,6 +1067,8 @@ class MainWindow(QMainWindow):
         s = self.settings
         self.spn_queue.setValue(int(s.value("queue", 20)))
         self.chk_gpu.setChecked(s.value("gpu", "true") == "true")
+        self.chk_words.setChecked(s.value("word_timing", "true") == "true")
+        self.cmb_mode.setCurrentIndex(max(0, self.cmb_mode.findData(s.value("mode", "popon"))))
         i = self.cmb_lang.findData(s.value("language", "en"))
         self.cmb_lang.setCurrentIndex(max(0, i))
         self.spn_chars.setValue(int(s.value("max_chars", 32)))
@@ -1034,6 +1096,8 @@ class MainWindow(QMainWindow):
         s.setValue("model", self.cmb_model.currentData() or "")
         s.setValue("queue", self.spn_queue.value())
         s.setValue("gpu", b(self.chk_gpu.isChecked()))
+        s.setValue("word_timing", b(self.chk_words.isChecked()))
+        s.setValue("mode", self.cmb_mode.currentData())
         s.setValue("language", self.cmb_lang.currentData())
         s.setValue("max_chars", self.spn_chars.value())
         s.setValue("max_lines", self.spn_lines.value())
@@ -1057,9 +1121,19 @@ class MainWindow(QMainWindow):
         s.setValue("burn_bold", b(self.burn_style.bold))
 
     def closeEvent(self, e):
-        if self.task and self.task.isRunning():
-            self.task.job.cancel()
-            self.task.wait(3000)
+        if self.unsaved_work() and not getattr(self, "skip_save_prompt", False):
+            ask = QMessageBox.question(
+                self, APP_NAME, "Save these captions as a project before closing?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+            if ask == QMessageBox.Cancel or (ask == QMessageBox.Save and not self.save_project()):
+                e.ignore()
+                return
+        for t in (self.task, self.peaks_task):
+            if t and t.isRunning():
+                t.job.cancel()
+                t.wait(3000)
+        self.autosave_timer.stop()
+        project.clear_autosave()
         self._save_options()
         super().closeEvent(e)
 
@@ -1208,7 +1282,12 @@ class MainWindow(QMainWindow):
         text = ""
         if 0 <= i < len(self.cues) and self.cues[i].start <= t < self.cues[i].end:
             text = self.cues[i].text
+            want = self.cues[i].position or self.cmb_pos.currentData()
+            if want != self.stage.position:
+                self.stage.set_position(want)
         self.stage.set_caption(text)
+        self.timeline.set_position(t, bool(self.player and
+                                           self.player.playbackState() == QMediaPlayer.PlayingState))
 
     # ------------------------------------------------------------ media
 
@@ -1221,7 +1300,9 @@ class MainWindow(QMainWindow):
             path = url.toLocalFile()
             if not path:
                 continue
-            if os.path.splitext(path)[1].lower() in (".srt", ".vtt", ".json"):
+            if path.lower().endswith(project.EXT):
+                self.open_project(path)
+            elif os.path.splitext(path)[1].lower() in (".srt", ".vtt", ".json"):
                 self.load_captions(path)
             else:
                 self.open_media(path)
@@ -1231,13 +1312,18 @@ class MainWindow(QMainWindow):
         if self.busy():
             return
         start = self.settings.value("last_dir", "")
-        path, _ = QFileDialog.getOpenFileName(self, "Open video or audio", start, MEDIA_FILTER)
-        if path:
+        path, _ = QFileDialog.getOpenFileName(self, "Open video or audio", start,
+                                              MEDIA_FILTER + ";;" + project.FILTER)
+        if path and path.lower().endswith(project.EXT):
+            self.open_project(os.path.normpath(path))
+        elif path:
             self.open_media(os.path.normpath(path))
 
-    def open_media(self, path: str):
+    def open_media(self, path: str, keep_captions: bool = False):
         if self.busy():
-            return
+            return False
+        if not keep_captions and not self.confirm_discard():
+            return False
         if not self.caps.ok:
             QMessageBox.warning(self, APP_NAME, "FFmpeg was not found. Set its location in Settings first.")
             return
@@ -1255,13 +1341,39 @@ class MainWindow(QMainWindow):
         self.slider.setRange(0, int(info.duration * 1000))
         self.stage.hint.setVisible(not info.has_video)
         self.stage.hint.setText("Audio only")
-        self.raw_cues, self.cues = [], []
+        if not keep_captions:
+            self.raw_cues, self.cues = [], []
+            self.raw_words = False
+            self.project_path = ""
+            self.saved_state = None
+        self.timeline.set_media(info.duration)
         self.refresh_table()
         if self.player:
             self.player.setSource(QUrl.fromLocalFile(path))
             self.player.pause()
         self.set_status(f"Loaded {os.path.basename(path)}")
         self.update_state()
+        self.load_waveform()
+        return True
+
+    def load_waveform(self):
+        """Read the audio peaks for the timeline in the background."""
+        if self.peaks_task and self.peaks_task.isRunning():
+            self.peaks_task.job.cancel()
+            self.peaks_task.wait(3000)
+        if not (self.media and self.media.acodec):
+            return
+        path, ffmpeg = self.media.path, self.ffmpeg_path
+        self.timeline.set_loading(True)
+        self.peaks_task = Task(lambda job, progress, live: (path, timeline.load_peaks(job, ffmpeg, path)), self)
+
+        def ready(result):
+            if self.media and result[0] == self.media.path:
+                self.timeline.set_peaks(result[1])
+
+        self.peaks_task.finished_ok.connect(ready)
+        self.peaks_task.failed.connect(lambda _m: self.timeline.set_loading(False))
+        self.peaks_task.start()
 
     def import_captions(self):
         if self.busy():
@@ -1281,6 +1393,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "No captions were found in that file.")
             return
         self.raw_cues = cues
+        self.raw_words = False
         self.cues = fix_timing([Cue(c.start, c.end, c.text) for c in cues],
                                ReflowOptions(min_duration=0.1, max_duration=3600))
         self.refresh_table()
@@ -1359,27 +1472,47 @@ class MainWindow(QMainWindow):
                 self, APP_NAME, "Replace the current captions with a new transcription?"
         ) != QMessageBox.Yes:
             return
-        opt = engine.WhisperOptions(
-            model=self.cmb_model.currentData() or "", language=self.cmb_lang.currentData(),
-            queue=self.spn_queue.value(), use_gpu=self.chk_gpu.isChecked(),
-            vad_model=self.settings.value("vad_model", "") or "")
+        opt = self.whisper_options()
         media, ffmpeg = self.media, self.ffmpeg_path
+        words = opt.word_timing
         self._save_options()
 
         def work(job, progress, live):
             return engine.transcribe(job, ffmpeg, media, opt, progress, live)
 
         def done(cues):
-            self.set_cues_from_raw(cues)
+            self.set_cues_from_raw(cues, words=words)
             self.set_status(f"Transcription finished: {len(self.cues)} captions")
             if not cues:
                 QMessageBox.information(self, APP_NAME, "Whisper did not find any speech in this file.")
 
-        self.run_task(work, done, live=lambda cues: self.set_cues_from_raw(cues, live=True))
+        self.run_task(work, done, live=lambda cues: self.set_cues_from_raw(cues, live=True, words=words))
 
-    def set_cues_from_raw(self, raw: List[Cue], live: bool = False):
+    def whisper_options(self) -> engine.WhisperOptions:
+        return engine.WhisperOptions(
+            model=self.cmb_model.currentData() or "", language=self.cmb_lang.currentData(),
+            queue=self.spn_queue.value(), use_gpu=self.chk_gpu.isChecked(),
+            vad_model=self.settings.value("vad_model", "") or "",
+            word_timing=self.chk_words.isChecked() and self.caps.whisper_words,
+            translate=self.chk_translate.isChecked() and self.caps.whisper_translate)
+
+    def rules(self):
+        return parse_rules(self.settings.value("word_list", "") or "")
+
+    def current_spec(self) -> pipeline.Spec:
+        """The window's settings as one job description (export, batch queue)."""
+        return pipeline.Spec(
+            whisper=self.whisper_options(), reflow=self.reflow_options(), rules=self.rules(),
+            formats=[k for k, c in self.fmt_checks.items() if c.isChecked()],
+            video=self.video_options(any_media=True),
+            position=self.cmb_pos.currentData(), mode=self.cmb_mode.currentData(),
+            outdir=self.ed_outdir.text().strip(),
+            check=CheckOptions(max_cps=float(self.settings.value("check_cps", 20))))
+
+    def set_cues_from_raw(self, raw: List[Cue], live: bool = False, words: bool = False):
         self.raw_cues = raw
-        self.cues = reflow(raw, self.reflow_options())
+        self.raw_words = words
+        self.cues = reflow(apply_rules(raw, self.rules(), words), self.reflow_options(), words)
         self.refresh_table(scroll_end=live)
         if not live:
             self.update_state()
@@ -1387,7 +1520,8 @@ class MainWindow(QMainWindow):
     def apply_formatting(self):
         if not self.raw_cues or self.busy():
             return
-        self.cues = reflow(self.raw_cues, self.reflow_options())
+        self.cues = reflow(apply_rules(self.raw_cues, self.rules(), self.raw_words),
+                           self.reflow_options(), self.raw_words)
         self.refresh_table()
         self.set_status(f"Formatted into {len(self.cues)} captions")
         self.update_state()
@@ -1427,6 +1561,7 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(False)
         if scroll_end and self.cues:
             self.table.scrollToBottom()
+        self.timeline.set_cues(self.cues)
         self.update_stats()
         self.on_select()
 
@@ -1453,10 +1588,12 @@ class MainWindow(QMainWindow):
         row = self.current_row()
         self.loading_editor = True
         ok = 0 <= row < len(self.cues)
-        for w in (self.ed_start, self.ed_end, self.ed_text):
+        for w in (self.ed_start, self.ed_end, self.ed_text, self.cmb_cue_pos):
             w.setEnabled(ok)
+        self.timeline.set_selected(row if ok else -1)
         if ok:
             c = self.cues[row]
+            self.cmb_cue_pos.setCurrentIndex(max(0, self.cmb_cue_pos.findData(c.position)))
             self.ed_start.setText(fmt_time(c.start))
             self.ed_end.setText(fmt_time(c.end))
             if self.ed_text.toPlainText() != c.text:
@@ -1495,6 +1632,25 @@ class MainWindow(QMainWindow):
         self.update_stats()
         self.stage._text = None
         self.on_position(int(self.position() * 1000))
+
+    def editor_position_changed(self):
+        row = self.current_row()
+        if self.loading_editor or not (0 <= row < len(self.cues)):
+            return
+        self.cues[row].position = self.cmb_cue_pos.currentData()
+        self.stage._text = None
+        self.on_position(int(self.position() * 1000))
+
+    def timeline_selected(self, i: int):
+        if 0 <= i < len(self.cues) and i != self.current_row():
+            self.table.selectRow(i)
+            self.table.scrollToItem(self.table.item(i, 0))
+
+    def timeline_changed(self, i: int):
+        if 0 <= i < len(self.cues):
+            cue = self.cues[i]
+            self.refresh_table()
+            self.select_cue(cue)
 
     def editor_times_changed(self):
         if self.loading_editor:
@@ -1572,7 +1728,7 @@ class MainWindow(QMainWindow):
                 return
             a, b = " ".join(words[:len(words) // 2]), " ".join(words[len(words) // 2:])
         mid = c.start + c.duration * len(a) / max(1, len(a) + len(b))
-        second = Cue(mid, c.end, b)
+        second = Cue(mid, c.end, b, c.position)
         c.end, c.text = mid, a
         self.cues.insert(row + 1, second)
         self.refresh_table()
@@ -1603,10 +1759,179 @@ class MainWindow(QMainWindow):
             self.refresh_table()
             self.update_state()
 
+    # ------------------------------------------------------------ projects
+
+    def confirm_discard(self) -> bool:
+        """Ask before throwing away captions that were never saved or exported."""
+        if not self.unsaved_work() or getattr(self, "skip_save_prompt", False):
+            return True
+        ask = QMessageBox.question(
+            self, APP_NAME, "The current captions have not been saved or exported.\n\nSave them as a project first?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if ask == QMessageBox.Cancel:
+            return False
+        return ask == QMessageBox.Discard or self.save_project()
+
+    def project_options(self) -> dict:
+        return {"max_chars": self.spn_chars.value(), "max_lines": self.spn_lines.value(),
+                "min_dur": self.spn_min.value(), "max_dur": self.spn_max.value(),
+                "upper": self.chk_upper.isChecked(), "strip_music": self.chk_music.isChecked(),
+                "position": self.cmb_pos.currentData(), "mode": self.cmb_mode.currentData()}
+
+    def to_project(self) -> project.Project:
+        return project.Project(media=self.media.path if self.media else "", raw=self.raw_cues,
+                               raw_words=self.raw_words, cues=self.cues, options=self.project_options(),
+                               name=self.ed_name.text().strip())
+
+    def save_project(self, ask: bool = False) -> bool:
+        if not self.cues:
+            return False
+        path = self.project_path
+        if ask or not path:
+            start = self.project_path or os.path.join(
+                self.ed_outdir.text().strip() or (os.path.dirname(self.media.path) if self.media else ""),
+                (self.ed_name.text().strip() or "captions") + project.EXT)
+            path, _ = QFileDialog.getSaveFileName(self, "Save project", start, project.FILTER)
+            if not path:
+                return False
+        try:
+            project.save(self.to_project(), path)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not save the project.\n\n{e}")
+            return False
+        self.project_path = os.path.normpath(path)
+        self.saved_state = self.state_key()
+        project.clear_autosave()
+        self.set_status(f"Saved {os.path.basename(path)}")
+        return True
+
+    def open_project_dialog(self):
+        if self.busy():
+            return
+        start = os.path.dirname(self.project_path) or self.settings.value("last_dir", "")
+        path, _ = QFileDialog.getOpenFileName(self, "Open project", start, project.FILTER)
+        if path:
+            self.open_project(os.path.normpath(path))
+
+    def open_project(self, path: str, recovered: bool = False) -> bool:
+        if self.busy() or not self.confirm_discard():
+            return False
+        try:
+            proj = project.load(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not open the project.\n\n{e}")
+            return False
+        self.saved_state = None                       # nothing to protect while loading
+        self.cues = []
+        if proj.media and os.path.isfile(proj.media):
+            self.open_media(proj.media, keep_captions=True)
+        elif proj.media:
+            QMessageBox.information(self, APP_NAME, "The video for this project was not found:\n\n"
+                                    f"{proj.media}\n\nThe captions are loaded; open the video to preview them.")
+        o = proj.options
+        for spin, key in ((self.spn_chars, "max_chars"), (self.spn_lines, "max_lines"),
+                          (self.spn_min, "min_dur"), (self.spn_max, "max_dur")):
+            if key in o:
+                spin.setValue(type(spin.value())(o[key]))
+        if "upper" in o:
+            self.chk_upper.setChecked(bool(o["upper"]))
+        if "strip_music" in o:
+            self.chk_music.setChecked(bool(o["strip_music"]))
+        self.cmb_pos.setCurrentIndex(max(0, self.cmb_pos.findData(o.get("position", "bottom"))))
+        self.cmb_mode.setCurrentIndex(max(0, self.cmb_mode.findData(o.get("mode", "popon"))))
+        self.raw_cues, self.raw_words, self.cues = proj.raw, proj.raw_words, proj.cues
+        if proj.name:
+            self.ed_name.setText(proj.name)
+        self.project_path = "" if recovered else os.path.normpath(path)
+        self.refresh_table()
+        self.saved_state = None if recovered else self.state_key()
+        self.set_status(("Recovered " if recovered else "Opened ") + f"{len(self.cues)} captions")
+        self.update_state()
+        return True
+
+    def autosave(self):
+        """Keep a recovery copy of unsaved work (every 20 seconds)."""
+        if self.busy() or not self.unsaved_work():
+            return
+        key = self.state_key()
+        if key == getattr(self, "_autosaved", None):
+            return
+        try:
+            project.save(self.to_project(), project.autosave_path())
+            self._autosaved = key
+        except OSError:
+            pass
+
+    def offer_recovery(self):
+        path = project.autosave_path()
+        if not os.path.isfile(path) or self.cues:
+            return
+        ask = QMessageBox.question(self, APP_NAME, "SI Caption Studio did not close normally last time.\n\n"
+                                   "Recover the captions you were working on?")
+        if ask == QMessageBox.Yes:
+            self.open_project(path, recovered=True)
+        project.clear_autosave()
+
+    # ------------------------------------------------------------ tools
+
+    def open_batch(self):
+        if self.busy():
+            return
+        self._save_options()
+        dialogs.BatchDialog(self).exec()
+
+    def open_check(self):
+        if self.check_dialog is not None:
+            self.check_dialog.close()
+        self.check_dialog = dialogs.CheckDialog(self)
+        self.check_dialog.show()
+
+    def edit_word_list(self):
+        dlg = dialogs.WordListDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.settings.setValue("word_list", dlg.text())
+        if dlg.apply_now.isChecked() and self.cues:
+            rules = self.rules()
+            n = 0
+            for c in self.cues:
+                new = replace_text(c.text, rules)
+                if new != c.text:
+                    c.text, n = new, n + 1
+            self.refresh_table()
+            self.set_status(f"Word list saved; {n} caption(s) corrected")
+        else:
+            self.set_status("Word list saved")
+
+    def find_replace(self):
+        if not self.cues or self.busy():
+            return
+        dlg = dialogs.ReplaceDialog(self)
+        if dlg.exec() != QDialog.Accepted or not dlg.find.text():
+            return
+        import re
+        find, repl = dlg.find.text(), dlg.repl.text()
+        body = re.escape(find)
+        if dlg.whole.isChecked():
+            body = (r"(?<!\w)" if find[:1].isalnum() else "") + body + (r"(?!\w)" if find[-1:].isalnum() else "")
+        pat = re.compile(body, 0 if dlg.case.isChecked() else re.I)
+        n = 0
+        for c in self.cues:
+            new, k = pat.subn(lambda m: repl, c.text)
+            if k:
+                c.text, n = new, n + k
+        self.cues = [c for c in self.cues if c.text.strip()]
+        if dlg.remember.isChecked():
+            old = self.settings.value("word_list", "") or ""
+            self.settings.setValue("word_list", (old + "\n" if old else "") + f"{find} => {repl}")
+        self.refresh_table()
+        self.update_state()
+        self.set_status(f"Replaced {n} occurrence(s)")
+
     # ------------------------------------------------------------ export
 
-    def video_options(self) -> Optional[engine.VideoOptions]:
-        if not (self.media and self.media.has_video):
+    def video_options(self, any_media: bool = False) -> Optional[engine.VideoOptions]:
+        if not any_media and not (self.media and self.media.has_video):
             return None
         if not (self.chk_sei.isChecked() or self.chk_soft.isChecked() or self.chk_burn.isChecked()):
             return None
@@ -1614,7 +1939,8 @@ class MainWindow(QMainWindow):
             container=self.cmb_container.currentData(), sei=self.chk_sei.isChecked(),
             with_708=self.chk_708.isChecked(), soft_track=self.chk_soft.isChecked(),
             burn_in=self.chk_burn.isChecked(), encoder=self.cmb_encoder.currentData() or "copy",
-            quality=self.spn_quality.value(), position=self.cmb_pos.currentData(), style=self.burn_style)
+            quality=self.spn_quality.value(), position=self.cmb_pos.currentData(),
+            mode=self.cmb_mode.currentData(), style=self.burn_style)
 
     def update_state(self, *_):
         busy = self.busy()
@@ -1634,6 +1960,12 @@ class MainWindow(QMainWindow):
         self.btn_reflow.setEnabled(not busy and bool(self.raw_cues))
         for b in self.tool_buttons:
             b.setEnabled(not busy)
+        self.chk_words.setEnabled(self.caps.whisper_words)
+        self.chk_translate.setEnabled(self.caps.whisper_translate)
+        self.btn_batch.setEnabled(not busy and self.caps.whisper)
+        self.btn_project.setEnabled(not busy)
+        self.act_save.setEnabled(bool(self.cues))
+        self.act_save_as.setEnabled(bool(self.cues))
         for w in (self.chk_sei, self.chk_soft, self.chk_burn, self.cmb_container):
             w.setEnabled(has_video)
         self.chk_708.setEnabled(has_video and self.chk_sei.isChecked())
@@ -1707,36 +2039,22 @@ class MainWindow(QMainWindow):
                                     ) != QMessageBox.Yes:
                 return
 
-        cues = [Cue(c.start, c.end, c.text) for c in self.cues if c.text.strip()]
+        cues = [Cue(c.start, c.end, c.text, c.position) for c in self.cues if c.text.strip()]
         media, ffmpeg = self.media, self.ffmpeg_path
-        fps = nominal_fps(media.fps if media else 0)
-        ctx = formats.ExportContext(
-            fps=fps, frames=int(media.duration * fps) if media else 0,
-            position=self.cmb_pos.currentData(), title=name)
+        spec = self.current_spec()
+        spec.video = vopt
         self._save_options()
         if self.player:
             self.player.pause()
+        state = self.state_key()
 
         def work(job, progress, live):
-            written = []
-            for key, path in targets:
-                job.check()
-                progress(f"Writing {formats.FORMATS[key].label}", None)
-                formats.export(cues, key, path, ctx)
-                written.append(path)
-            verified = None
-            if vopt:
-                engine.make_video(job, ffmpeg, media, cues, vopt, video_out, progress)
-                written.append(video_out)
-                h264 = (vopt.encoder == "copy" and media.vcodec == "h264") or "264" in vopt.encoder \
-                    or (vopt.encoder == "copy" and media.vcodec != "hevc")
-                if vopt.sei and h264:
-                    progress("Verifying embedded captions", None)
-                    verified = len(engine.read_embedded(ffmpeg, video_out))
-            return written, verified
+            res = pipeline.export_all(job, ffmpeg, media, cues, spec, outdir, name, progress)
+            return res.written, res.verified
 
         def done(result):
             written, verified = result
+            self.saved_state = state
             self.set_status(f"Export finished: {len(written)} file(s) in {outdir}")
             lines = "\n".join("•  " + os.path.basename(p) for p in written)
             extra = ""
@@ -1769,6 +2087,8 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StreamingIdiot.SICaptionStudio")
     except Exception:
         pass
+    if cli.wants_cli(sys.argv[1:]):         # command-line mode: no window
+        sys.exit(cli.main(sys.argv[1:]))
     if "--self-update" in sys.argv[1:]:     # update without the window, then start the new version
         try:
             rel = appupdate.latest_release()
@@ -1788,8 +2108,12 @@ def main():
     win.show()
     QTimer.singleShot(4000, win.check_for_update)
     args = [a for a in sys.argv[1:] if os.path.isfile(a)]
-    if args:
+    if args and args[0].lower().endswith(project.EXT):
+        QTimer.singleShot(100, lambda: win.open_project(os.path.abspath(args[0])))
+    elif args:
         QTimer.singleShot(100, lambda: win.open_media(os.path.abspath(args[0])))
+    else:
+        QTimer.singleShot(300, win.offer_recovery)
     sys.exit(app.exec())
 
 

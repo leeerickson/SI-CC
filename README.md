@@ -29,16 +29,45 @@ and restarts. Settings also updates FFmpeg and downloads Whisper models.
 
 ## What it does
 
-- **Transcribe** any video or audio file FFmpeg can read, with language choice and optional
-  voice-activity detection for tighter timing.
+- **Transcribe** any video or audio file FFmpeg can read. Word-level timing starts each
+  caption when its first word is spoken. Optional voice-activity detection, and
+  translation of other languages to English.
+- **Word list**: names and terms Whisper gets wrong, corrected automatically after every
+  transcription (`what Whisper writes => what it should be`).
 - **Format** captions for broadcast: characters per line, lines per caption, minimum and
-  maximum duration, upper case, music-only removal.
-- **Edit** text and timing against a video preview.
+  maximum duration, upper case, music-only removal, pop-on or roll-up, top or bottom
+  (also per caption, to keep one off a lower-third graphic).
+- **Edit** text and timing against a video preview and a waveform timeline: drag a caption
+  to move it, drag its edge to retime it. Find and replace across all captions.
+- **Check** captions against delivery rules: reading rate, line length, time on screen,
+  overlaps, gaps, characters CEA-608 cannot show.
 - **Export caption files**: SRT, WebVTT, SCC, MCC, TTML, ASS, SBV, plain text.
 - **Make a captioned video**:
   - embedded **CEA-608 / CEA-708** captions (A/53 SEI in H.264 or HEVC), with or without re-encoding
   - a soft subtitle track
   - burned-in captions
+- **Batch queue**: drop in a folder and let it transcribe and export every file unattended.
+- **Projects**: save a job (`.sicap`) and reopen it later; unsaved work is recovered after a crash.
+
+## Command line
+
+Any of the output options runs the job without opening the window:
+
+```
+"SI Caption Studio.exe" video.mp4 --srt --scc --embed
+"SI Caption Studio.exe" D:\Recital --formats srt,vtt --outdir D:\Captions --skip-existing
+"SI Caption Studio.exe" video.mp4 --captions fixed.srt --embed --rollup 3
+"SI Caption Studio.exe" --help
+```
+
+Options that are not given use what was last set in the app (model, language, formatting,
+word list). The exe is a windowed program, so a batch file has to wait for it explicitly,
+and `--log` keeps the progress output:
+
+```
+start /wait "" "SI Caption Studio.exe" video.mp4 --srt --log captions.log
+if errorlevel 1 echo Captioning failed
+```
 
 ## Run from source
 

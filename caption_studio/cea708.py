@@ -53,14 +53,14 @@ def _service_blocks(data: bytes, service: int = 1) -> bytes:
     return bytes(out)
 
 
-def _define_window(win: int, rows: int, cols: int, position: str) -> bytes:
+def _define_window(win: int, rows: int, cols: int, position: str, visible: bool = False) -> bytes:
     if position == "bottom":
         anchor_v, anchor_pt = 70, 7           # bottom centre
     else:
         anchor_v, anchor_pt = 4, 1            # top centre
     return bytes([
         0x98 + win,
-        0x18,                                 # hidden, row lock, column lock, priority 0
+        0x38 if visible else 0x18,            # visible?, row lock, column lock, priority 0
         anchor_v & 0x7F,                      # absolute positioning
         105,                                  # horizontal centre of the 210-cell grid
         (anchor_pt << 4) | ((rows - 1) & 0x0F),
@@ -72,12 +72,36 @@ def _define_window(win: int, rows: int, cols: int, position: str) -> bytes:
 class DtvccEncoder:
     """Turns cues into timed DTVCC service-1 command blocks (pop-on style)."""
 
-    def __init__(self, position: str = "bottom", align: str = "center"):
+    def __init__(self, position: str = "bottom", align: str = "center", mode: str = "popon"):
         self.position = position
         self.align = align
+        self.mode = mode
+
+    def _rollup_events(self, cues: List[Cue], rows: int) -> List[Tuple[float, bytes]]:
+        """One visible window; a carriage return scrolls it for every new row."""
+        ev: List[Tuple[float, bytes]] = []
+        fresh = True
+        ordered = sorted(cues, key=lambda c: c.start)
+        for t, text, clear in cea608.rollup_lines(ordered):
+            data = bytearray()
+            if fresh:                                   # (re)create the window empty
+                data += bytes([0x8C, 0x01]) + _define_window(0, rows, 32, self.position, visible=True)
+                data += bytes([0x92, (rows - 1) & 0x0F, 0])
+                fresh = False
+            else:
+                data.append(0x0D)                       # CR: roll up one row
+            data += _encode_text(text)
+            ev.append((t, bytes(data)))
+            if clear:
+                end = max((c.end for c in ordered if c.start <= t + 1e-6), default=t)
+                ev.append((end, bytes([0x8C, 0x01])))   # DeleteWindows(0)
+                fresh = True
+        return ev
 
     def events(self, cues: List[Cue]) -> List[Tuple[float, bytes]]:
         """Return (earliest time, service data) in transmission order."""
+        if cea608.rollup_rows(self.mode):
+            return self._rollup_events(cues, cea608.rollup_rows(self.mode))
         ev: List[Tuple[float, bytes]] = []
         cues = sorted(cues, key=lambda c: c.start)
         for i, cue in enumerate(cues):
@@ -86,7 +110,7 @@ class DtvccEncoder:
                 continue
             win, other = i % 2, 1 - (i % 2)
             width = max(len(r) for r in rows)
-            load = bytearray(_define_window(win, len(rows), max(width, 1), self.position))
+            load = bytearray(_define_window(win, len(rows), max(width, 1), cue.position or self.position))
             for r, text in enumerate(rows):
                 col = (width - len(text)) // 2 if self.align == "center" else 0
                 load += bytes([0x92, r & 0x0F, col & 0x3F])      # SetPenLocation
@@ -129,15 +153,15 @@ class CcDataBuilder:
     """Generates the cc_data constructs for every video frame."""
 
     def __init__(self, cues: List[Cue], fps: Fraction, position: str = "bottom",
-                 align: str = "center", with_708: bool = True):
+                 align: str = "center", with_708: bool = True, mode: str = "popon"):
         self.fps = Fraction(fps)
         self.cc_count, self.n608 = rate_params(self.fps)
-        self.slots: Dict[int, cea608.Pair] = cea608.schedule(cues, position, align)
+        self.slots: Dict[int, cea608.Pair] = cea608.schedule(cues, position, align, mode)
         # DTVCC queue: (earliest time in seconds, channel packet)
         self.queue: List[Tuple[Fraction, bytes]] = []
         if with_708:
             seq = 0
-            for t, data in DtvccEncoder(position, align).events(cues):
+            for t, data in DtvccEncoder(position, align, mode).events(cues):
                 pkts, seq = _packets(data, seq)
                 when = Fraction(t).limit_denominator(100000)
                 for p in pkts:

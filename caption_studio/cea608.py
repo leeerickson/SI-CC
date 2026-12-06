@@ -22,6 +22,8 @@ RCL = (0x14, 0x20)   # resume caption loading (pop-on)
 EDM = (0x14, 0x2C)   # erase displayed memory
 ENM = (0x14, 0x2E)   # erase non-displayed memory
 EOC = (0x14, 0x2F)   # end of caption (flip memories)
+CR = (0x14, 0x2D)    # carriage return (roll-up)
+RU = {2: (0x14, 0x25), 3: (0x14, 0x26), 4: (0x14, 0x27)}   # roll-up captions, n rows
 
 _PAC_ROW = {
     1: (0x11, 0x40), 2: (0x11, 0x60), 3: (0x12, 0x40), 4: (0x12, 0x60),
@@ -156,6 +158,7 @@ def cue_units(cue: Cue, position: str = "bottom", align: str = "center") -> List
     if not rows:
         return []
     units: List[List[Pair]] = [[RCL, RCL], [ENM, ENM]]
+    position = cue.position or position
     first_row = 15 - len(rows) + 1 if position == "bottom" else 2
     for i, text in enumerate(rows):
         col = (MAX_COLS - len(text)) // 2 if align == "center" else 0
@@ -164,11 +167,64 @@ def cue_units(cue: Cue, position: str = "bottom", align: str = "center") -> List
     return units
 
 
-def schedule(cues: List[Cue], position: str = "bottom", align: str = "center") -> Dict[int, Pair]:
+def rollup_rows(mode: str) -> int:
+    """Number of rows for a roll-up mode name, or 0 for pop-on."""
+    return {"rollup2": 2, "rollup3": 3, "rollup4": 4}.get(mode, 0)
+
+
+def rollup_lines(cues: List[Cue]) -> List[Tuple[float, str, bool]]:
+    """Roll-up text as (time, row text, clear screen afterwards).
+
+    Each row of a caption scrolls in on its own; the rows of one caption share
+    its time evenly.  The screen is cleared when nothing follows for a while.
+    """
+    out: List[Tuple[float, str, bool]] = []
+    cues = sorted(cues, key=lambda c: c.start)
+    for i, cue in enumerate(cues):
+        rows = layout_cue(cue)
+        if not rows:
+            continue
+        step = cue.duration / len(rows)
+        nxt = cues[i + 1].start if i + 1 < len(cues) else None
+        for k, text in enumerate(rows):
+            clear = k == len(rows) - 1 and (nxt is None or nxt - cue.end > 2.0)
+            out.append((cue.start + k * step, text, clear))
+    return out
+
+
+def _schedule_rollup(cues: List[Cue], position: str, rows: int) -> Dict[int, Pair]:
+    slots: Dict[int, Pair] = {}
+
+    def place(at: int, unit: List[Pair]) -> int:
+        while any((at + k) in slots for k in range(len(unit))):
+            at += 1
+        for k, p in enumerate(unit):
+            slots[at + k] = p
+        return at + len(unit)
+
+    base_row = 15 if position == "bottom" else rows      # top: the window ends on row `rows`
+    cursor = 0
+    for t, text, clear in rollup_lines(cues):
+        at = max(cursor, int(Fraction(t).limit_denominator(100000) / SLOT))
+        units = [[RU[rows], RU[rows]], [CR, CR]] + _pac_units(base_row, 0) + _text_units(text)
+        for u in units:
+            at = place(at, u)
+        cursor = at
+        if clear:
+            end = max((c.end for c in cues if c.start <= t + 1e-6), default=t)
+            place(max(cursor, int(Fraction(end).limit_denominator(100000) / SLOT)), [EDM, EDM])
+    return slots
+
+
+def schedule(cues: List[Cue], position: str = "bottom", align: str = "center",
+             mode: str = "popon") -> Dict[int, Pair]:
     """Build the field-1 schedule: slot index -> byte pair (without parity).
 
-    Captions are loaded ahead of time so they pop on at the cue start.
+    Pop-on captions are loaded ahead of time so they appear at the cue start;
+    roll-up text is sent from the cue start and scrolls as it arrives.
     """
+    if rollup_rows(mode):
+        return _schedule_rollup(cues, position, rollup_rows(mode))
     slots: Dict[int, Pair] = {}
 
     def free(at: int, n: int) -> bool:
@@ -220,8 +276,8 @@ def _df_timecode(slot: int) -> str:
 
 
 def to_scc(cues: List[Cue], position: str = "bottom", align: str = "center",
-           hour_offset: int = 0) -> str:
-    slots = schedule(cues, position, align)
+           hour_offset: int = 0, mode: str = "popon") -> str:
+    slots = schedule(cues, position, align, mode)
     out = ["Scenarist_SCC V1.0", ""]
     keys = sorted(slots)
     i = 0
