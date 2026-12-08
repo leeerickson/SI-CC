@@ -24,7 +24,7 @@ from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine,
                project, theme, timeline)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
                    parse_rules, reflow, replace_text, set_speaker, shift)
-from .licensing import LIC
+from .licensing import LIC, PRO_FEATURES, edition, is_pro
 from .silicense_qt import LicenseDialog, enforce
 
 try:
@@ -673,12 +673,25 @@ class MainWindow(QMainWindow):
     def update_register_button(self):
         st = LIC.status()
         if st.licensed:
-            self.btn_register.setText("Registered")
+            self.btn_register.setText("Registered · " + ("Pro" if st.tier >= 2 else "Standard"))
         elif st.state == "trial":
             self.btn_register.setText(f"Register ({st.days_left} day{'s' if st.days_left != 1 else ''} left)")
         else:
             self.btn_register.setText("Register…")
-        self.btn_register.setToolTip(st.message)
+        self.btn_register.setToolTip(st.message + ("" if is_pro() else f"\nPro adds {PRO_FEATURES}."))
+
+    def require_pro(self, what: str) -> bool:
+        """True when Pro features may be used (Pro licence, or still in the trial)."""
+        if is_pro():
+            return True
+        box = QMessageBox(QMessageBox.Information, APP_NAME,
+                          f"{what} is part of the Pro edition.\n\nPro adds {PRO_FEATURES}.", parent=self)
+        reg = box.addButton("Register…", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is reg:
+            self.open_register()
+        return is_pro()
 
     def open_register(self):
         LicenseDialog(LIC, APP_NAME, self).exec()
@@ -790,7 +803,12 @@ class MainWindow(QMainWindow):
         bw.setObjectName("Tool")
         bw.setToolTip("Names and terms to correct after every transcription")
         bw.clicked.connect(self.edit_word_list)
+        self.btn_translate = QPushButton("Translate captions…")
+        self.btn_translate.setObjectName("Tool")
+        self.btn_translate.setToolTip("Translate the captions into another language on this computer (Pro)")
+        self.btn_translate.clicked.connect(self.open_translate)
         l2.addWidget(bw)
+        l2.addWidget(self.btn_translate)
         self.btn_transcribe = QPushButton("Transcribe")
         self.btn_transcribe.setObjectName("Primary")
         self.btn_transcribe.clicked.connect(self.start_transcribe)
@@ -2012,8 +2030,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ tools
 
+    def open_translate(self):
+        if self.busy() or not self.cues:
+            if not self.cues:
+                self.set_status("Transcribe or import captions first, then translate them")
+            return
+        if self.require_pro("Translation into other languages"):
+            dialogs.TranslateDialog(self).exec()
+
     def open_batch(self):
-        if self.busy():
+        if self.busy() or not self.require_pro("The batch queue"):
             return
         self._save_options()
         dialogs.BatchDialog(self).exec()

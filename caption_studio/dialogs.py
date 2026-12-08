@@ -9,10 +9,10 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QComboBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
-from . import cues as cuemod, engine, formats, pipeline, theme
+from . import cues as cuemod, engine, formats, pipeline, theme, translate
 from .cli import MEDIA_EXT
 
 
@@ -533,3 +533,165 @@ class ReplaceDialog(QDialog):
         box.accepted.connect(self.accept)
         box.rejected.connect(self.reject)
         lay.addWidget(box)
+
+
+# ---------------------------------------------------------------- translate
+
+class TranslateDialog(QDialog):
+    """Translate the open captions into another language with a model on this computer."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.task = None
+        self.setWindowTitle("Translate captions")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(10)
+        lay.addWidget(_muted(
+            "Translation runs on this computer; nothing is sent to the internet. The model is downloaded "
+            "once. Machine translation makes mistakes: have someone who reads the language check it."))
+        s = win.settings
+        form = QFormLayout()
+        self.src = QComboBox()
+        self.dst = QComboBox()
+        for name, code in translate.LANGUAGES:
+            self.src.addItem(name, code)
+            self.dst.addItem(name, code)
+        spoken = "en" if win.chk_translate.isChecked() else win.cmb_lang.currentData()
+        self.src.setCurrentIndex(max(0, self.src.findData(spoken if spoken in translate.CODES else "en")))
+        self.dst.setCurrentIndex(max(0, self.dst.findData(s.value("translate_to", "es"))))
+        self.model = QComboBox()
+        form.addRow("From", self.src)
+        form.addRow("To", self.dst)
+        form.addRow("Model", self.model)
+        lay.addLayout(form)
+        self.note = _muted("")
+        lay.addWidget(self.note)
+        lay.addWidget(_muted("The translation replaces the captions in the editor, with the same timing. "
+                             "Ctrl+Z brings the original back; save or export the original first if you want both."))
+        foot = QHBoxLayout()
+        self.lbl = QLabel("")
+        self.lbl.setObjectName("Stat")
+        self.bar = QProgressBar()
+        self.bar.setFixedWidth(180)
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.bar.hide()
+        self.btn_go = QPushButton("Translate")
+        self.btn_go.setObjectName("Primary")
+        self.btn_go.clicked.connect(self.start)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.reject)
+        foot.addWidget(self.lbl, 1)
+        foot.addWidget(self.bar)
+        foot.addWidget(self.btn_go)
+        foot.addWidget(self.btn_close)
+        lay.addLayout(foot)
+        self.fill_models(s.value("translate_model", "") or "")
+        self.model.currentIndexChanged.connect(self.describe)
+        self.describe()
+
+    def fill_models(self, want: str):
+        best = translate.best_installed()
+        want = want if translate.by_key(want) and (translate.installed(translate.by_key(want)) or not best) \
+            else (best.key if best else translate.MODELS[0].key)
+        self.model.blockSignals(True)
+        self.model.clear()
+        for m in translate.MODELS:
+            self.model.addItem(m.label + ("  ·  installed" if translate.installed(m) else "  ·  not downloaded"), m.key)
+        self.model.setCurrentIndex(max(0, self.model.findData(want)))
+        self.model.blockSignals(False)
+
+    def chosen(self) -> translate.TranslationModel:
+        return translate.by_key(self.model.currentData())
+
+    def describe(self, *_):
+        m = self.chosen()
+        self.note.setText(m.note + ("" if translate.installed(m) else "  It is downloaded when you press Translate."))
+
+    def running(self) -> bool:
+        return bool(self.task and self.task.isRunning())
+
+    def start(self):
+        from .app import Task
+        win, m = self.win, self.chosen()
+        src, dst = self.src.currentData(), self.dst.currentData()
+        if src == dst:
+            QMessageBox.information(self, "Translate captions", "Choose two different languages.")
+            return
+        problem = translate.available()
+        if problem:
+            QMessageBox.warning(self, "Translate captions", problem)
+            return
+        cues = [cuemod.Cue(c.start, c.end, c.text, c.position) for c in win.cues]
+        chars, lines = win.spn_chars.value(), win.spn_lines.value()
+
+        def work(job, progress, live):
+            if not translate.installed(m):
+                translate.download_model(job, m, progress)
+            progress("Loading the translation model", None)
+            return translate.translate_cues(job, m, cues, src, dst, chars, progress, lines)
+
+        self.task = Task(work, self)
+        self.task.progress.connect(self.on_progress)
+        self.task.finished_ok.connect(lambda out: self.finish(out, dst, m))
+        self.task.failed.connect(self.fail)
+        self.task.cancelled.connect(lambda: self.fail(""))
+        for w in (self.src, self.dst, self.model, self.btn_go):
+            w.setEnabled(False)
+        self.btn_close.setText("Cancel")
+        self.bar.show()
+        self.task.start()
+
+    def on_progress(self, status: str, frac):
+        self.lbl.setText(status)
+        self.bar.setRange(0, 0 if frac is None else 1000)
+        if frac is not None:
+            self.bar.setValue(int(frac * 1000))
+
+    def fail(self, message: str):
+        for w in (self.src, self.dst, self.model, self.btn_go):
+            w.setEnabled(True)
+        self.btn_close.setText("Close")
+        self.bar.hide()
+        self.lbl.setText("Stopped" if not message else "")
+        self.fill_models(self.model.currentData())
+        self.describe()
+        if message:
+            QMessageBox.warning(self, "Translate captions", message)
+
+    def finish(self, out, dst: str, m):
+        win = self.win
+        win.settings.setValue("translate_to", dst)
+        win.settings.setValue("translate_model", m.key)
+        win.record_history(force=True)
+        win.cues = out
+        win.raw_cues = [cuemod.Cue(c.start, c.end, c.text, c.position) for c in out]
+        win.raw_words = False
+        win.refresh_table()
+        win.update_state()
+        win.record_history(force=True)
+        name = win.ed_name.text().strip()
+        stem, _, tail = name.rpartition(".")
+        if stem and tail in translate.CODES:
+            name = stem
+        if name:
+            win.ed_name.setText(f"{name}.{dst}")
+        win.set_status(f"Translated {len(out)} captions to {translate.language_name(dst)}  ·  Ctrl+Z to go back")
+        self.task = None
+        self.accept()
+
+    def reject(self):
+        if self.running():
+            self.lbl.setText("Stopping…")
+            self.task.job.cancel()
+            return
+        super().reject()
+
+    def done(self, code):
+        if self.running():
+            self.task.job.cancel()
+            self.task.wait(8000)
+        super().done(code)

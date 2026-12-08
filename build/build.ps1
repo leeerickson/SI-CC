@@ -25,8 +25,9 @@ if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --name $name --icon $ico `
     --distpath $OutDir --workpath $work --specpath $work `
     --paths $src --add-data "$src\fonts;fonts" --add-binary "$Ffmpeg;." `
-    --exclude-module tkinter --exclude-module numpy --exclude-module scipy --exclude-module matplotlib `
-    --exclude-module PIL --exclude-module cv2 `
+    --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib `
+    --exclude-module PIL --exclude-module cv2 --collect-all ctranslate2 --hidden-import sentencepiece `
+        --add-binary "$(Split-Path $py)\Lib\site-packages\sentencepiece.libs\*.dll;sentencepiece.libs" `
     (Join-Path $src "SI Caption Studio.pyw")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 

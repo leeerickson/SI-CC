@@ -41,6 +41,8 @@ class Spec:
     captions: str = ""                               # use this caption file instead of transcribing
     project: bool = False                            # also save a .sicap project
     check: CheckOptions = field(default_factory=CheckOptions)
+    translate_to: List[str] = field(default_factory=list)   # also write caption files in these languages
+    translate_from: str = "en"
 
 
 @dataclass
@@ -112,6 +114,22 @@ def process_file(job: engine.Job, ffmpeg: str, path: str, spec: Spec,
     name = os.path.splitext(os.path.basename(path))[0]
     res = export_all(job, ffmpeg, media, cues, spec, outdir, name, progress)
     res.raw = raw
+    if spec.translate_to:
+        from . import translate
+        model = translate.best_installed()
+        if not model:
+            raise engine.EngineError("No translation model is installed. Open the app, choose "
+                                     "Translate captions, and download one first.")
+        fps = nominal_fps(media.fps)
+        for lang in spec.translate_to:
+            done = translate.translate_cues(job, model, cues, spec.translate_from, lang,
+                                            spec.reflow.max_chars, progress, spec.reflow.max_lines)
+            ctx = formats.ExportContext(fps=fps, frames=int(media.duration * fps), position=spec.position,
+                                        title=f"{name} ({lang})", mode=spec.mode)
+            for key in spec.formats or ["srt"]:
+                dest = os.path.join(outdir, f"{name}.{lang}{formats.FORMATS[key].ext}")
+                formats.export(done, key, dest, ctx)
+                res.written.append(os.path.normpath(dest))
     chk = spec.check
     chk.max_chars, chk.max_lines = spec.reflow.max_chars, spec.reflow.max_lines
     chk.fps = float(nominal_fps(media.fps))

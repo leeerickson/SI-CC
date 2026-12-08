@@ -16,3 +16,13 @@ Not included, downloaded by the app on request:
 |---|---|---|
 | Whisper models (ggml) | MIT | https://huggingface.co/ggerganov/whisper.cpp |
 | Silero VAD model (ggml) | MIT | https://huggingface.co/ggml-org/whisper-vad |
+
+## Translation (Pro)
+
+| Component | License | Source |
+|---|---|---|
+| CTranslate2 (bundled) | MIT | https://github.com/OpenNMT/CTranslate2 |
+| SentencePiece (bundled) | Apache 2.0 | https://github.com/google/sentencepiece |
+| NumPy (bundled) | BSD 3-Clause | https://numpy.org |
+| MADLAD-400 3B translation model (downloaded on request) | Apache 2.0 | https://huggingface.co/Nextcloud-AI/madlad400-3b-mt-ct2-int8 |
+| M2M-100 translation models (downloaded on request) | MIT | https://huggingface.co/jncraton/m2m100_1.2B-ct2-int8 |

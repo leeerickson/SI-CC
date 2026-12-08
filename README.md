@@ -33,11 +33,18 @@ The app runs as a full 30-day trial. After that it needs a registration code, wh
 address (not to one computer) and works offline. Get one from the
 [registration page](https://streamingidiot.com/register-your-software/), then use **Register** in the header.
 
+There are two editions. **Standard** has everything for captioning one file at a time. **Pro** adds the
+batch queue and watch folder, the command line, and translation into other languages. The trial runs
+as Pro.
+
 ## What it does
 
 - **Transcribe** any video or audio file FFmpeg can read. Word-level timing starts each
   caption when its first word is spoken. Optional voice-activity detection, and
   translation of other languages to English.
+- **Translate captions** into 40+ languages on your own computer (Pro). Nothing is sent to the
+  internet; a translation model (0.5 to 2.8 GB) is downloaded once. Timing is kept, sentences are
+  translated whole, and the result can be undone. Machine translation needs a human check.
 - **Word list**: names and terms Whisper gets wrong, corrected automatically after every
   transcription (`what Whisper writes => what it should be`).
 - **Format** captions for broadcast: characters per line, lines per caption, minimum and
@@ -68,6 +75,7 @@ Any of the output options runs the job without opening the window:
 "SI Caption Studio.exe" video.mp4 --srt --scc --embed
 "SI Caption Studio.exe" D:\Recital --formats srt,vtt --outdir D:\Captions --skip-existing
 "SI Caption Studio.exe" D:\Incoming --srt --embed --watch
+"SI Caption Studio.exe" show.mp4 --srt --vtt --translate-to es,fr
 "SI Caption Studio.exe" video.mp4 --captions fixed.srt --embed --rollup 3
 "SI Caption Studio.exe" --help
 ```

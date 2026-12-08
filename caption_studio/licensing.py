@@ -11,3 +11,18 @@ LIC = LicenseManager(
     "si-caption-studio", "/vIubaSf4s5Ub2XtUTgae/lWdjx2ADPvCinX6z5yCRg=", vendor="StreamingIdiot",
     server_url="https://streamingidiot.com/", buy_url="https://streamingidiot.com/register-your-software/",
     buy_label="Registration page", trial_days=30, tiers={1: "Standard", 2: "Pro"})
+
+
+PRO_FEATURES = "the batch queue and watch folder, the command line, and translation into other languages"
+
+
+def edition() -> str:
+    """'pro', 'standard', 'trial' (everything unlocked) or 'none' (trial over, not registered)."""
+    st = LIC.status()
+    if st.licensed:
+        return "pro" if st.tier >= 2 else "standard"
+    return "trial" if st.state == "trial" else "none"
+
+
+def is_pro() -> bool:
+    return edition() in ("pro", "trial")
