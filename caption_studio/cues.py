@@ -436,3 +436,84 @@ def check(cues: List[Cue], opt: CheckOptions) -> List[Issue]:
             if bad:
                 issues.append(Issue(i, "chars", "CEA-608 cannot show: " + " ".join(bad)))
     return issues
+
+
+def fix_issues(cues: List[Cue], opt: CheckOptions) -> List[Cue]:
+    """Repair what ``check`` finds where that can be done safely.
+
+    Empty captions are dropped, text is re-wrapped (or the caption split) to fit
+    the line limits, overlaps and too-small gaps are trimmed, and captions that
+    are too short or too fast are stretched into the free time around them or
+    merged with a neighbour. Returns a new list; the input is not changed.
+    """
+    gap = opt.min_gap_frames / opt.fps if opt.min_gap_frames else 0.0
+    ropt = ReflowOptions(max_chars=opt.max_chars, max_lines=opt.max_lines)
+    out: List[Cue] = []
+    for c in sorted(cues, key=lambda c: c.start):
+        if not c.text.strip():
+            continue
+        lines = c.lines
+        if max(len(l) for l in lines) <= opt.max_chars and len(lines) <= opt.max_lines:
+            out.append(Cue(c.start, c.end, c.text, c.position))
+            continue
+        chunks = _chunk_words(c.text.split(), ropt)
+        total = sum(sum(len(l) for l in ch) + len(ch) for ch in chunks) or 1
+        t = c.start
+        for ch in chunks:
+            d = c.duration * (sum(len(l) for l in ch) + len(ch)) / total
+            out.append(Cue(t, t + d, "\n".join(_balance(ch, opt.max_chars)), c.position))
+            t += d
+
+    def need(c: Cue) -> float:
+        chars = sum(len(l) for l in c.lines)
+        return max(opt.min_duration, 0.0 if _is_music(c.text) else chars / opt.max_cps)
+
+    def stretch():
+        for i, c in enumerate(out):
+            nxt = out[i + 1].start - gap if i + 1 < len(out) else float("inf")
+            prev = out[i - 1].end + gap if i else 0.0
+            if c.end > nxt:                                   # overlap or gap too small
+                c.end = max(c.start + 0.05, nxt)
+            if c.duration > opt.max_duration:
+                c.end = c.start + opt.max_duration
+            want = min(need(c), opt.max_duration)
+            if c.duration < want - 1e-6:
+                c.end = min(c.start + want, max(nxt, c.end))
+            if c.duration < want - 1e-6:
+                c.start = max(min(prev, c.start), c.end - want, c.start - 0.5, 0.0)   # at most 0.5 s early
+
+    stretch()
+    i = 0
+    while i < len(out):                                       # still too short: join a neighbour
+        c = out[i]
+        if c.duration >= opt.min_duration - 1e-6:
+            i += 1
+            continue
+        for j in (i + 1, i - 1):
+            if not (0 <= j < len(out)):
+                continue
+            a, b = (c, out[j]) if j > i else (out[j], c)
+            lines = wrap_words((a.text + " " + b.text).split(), opt.max_chars)
+            if b.start - a.end <= 1.0 and len(lines) <= opt.max_lines:
+                a.end, a.text = b.end, "\n".join(_balance(lines, opt.max_chars))
+                out.remove(b)
+                i = max(0, min(i, j) - 1)
+                break
+        else:
+            i += 1
+    stretch()
+    return out
+
+
+SPEAKER = re.compile(r"^>>[ \t]*(?:[^\n:]{1,24}:[ \t]+)?")
+
+
+def set_speaker(text: str, name: Optional[str], max_chars: int = 0) -> str:
+    """Mark a caption as a change of speaker (``>>``, optionally with a name); None removes the mark."""
+    body = SPEAKER.sub("", text.lstrip(), count=1)
+    if name is None:
+        return body
+    out = ">> " + (name.strip() + ": " if name.strip() else "") + body
+    if max_chars and any(len(l) > max_chars for l in out.split("\n")):
+        out = "\n".join(wrap_words(out.split(), max_chars))
+    return out

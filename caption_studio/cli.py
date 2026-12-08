@@ -23,7 +23,7 @@ MEDIA_EXT = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm", ".ts", ".mts", ".m
 
 # flags that switch the program into command-line mode
 _TRIGGERS = ("--help", "-h", "--version", "--formats", "--embed", "--soft", "--burn", "--outdir",
-             "--captions", "--project", "--check") + tuple("--" + k for k in formats.FORMATS)
+             "--captions", "--project", "--check", "--watch") + tuple("--" + k for k in formats.FORMATS)
 
 
 def wants_cli(argv: List[str]) -> bool:
@@ -91,6 +91,9 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--project", action="store_true", help="also save a .sicap project file")
     g.add_argument("--check", action="store_true", help="list captions that break delivery rules")
     g.add_argument("--skip-existing", action="store_true", help="skip sources whose first output exists")
+    g.add_argument("--watch", action="store_true",
+                   help="keep running: caption new files as they arrive in the given folders")
+    g.add_argument("--interval", type=int, default=10, metavar="SEC", help="with --watch: seconds between looks")
     g.add_argument("--log", metavar="FILE", help="also write progress to this file")
     g.add_argument("--ffmpeg", metavar="FILE", help="ffmpeg.exe to use")
     return p
@@ -219,17 +222,23 @@ def main(argv: List[str]) -> int:
     say(f"SI Caption Studio {__version__}  -  {len(files)} file(s)")
     failed = 0
     job = engine.Job()
-    for n, path in enumerate(files, 1):
-        name = os.path.basename(path)
+    skip_existing = a.skip_existing or a.watch
+
+    def first_output(path: str) -> str:
         outdir = spec.outdir or os.path.dirname(os.path.abspath(path))
-        stem = os.path.splitext(name)[0]
-        if a.skip_existing:
-            first = (os.path.join(outdir, stem + formats.FORMATS[spec.formats[0]].ext) if spec.formats
-                     else os.path.join(outdir, f"{stem}_captioned.{spec.video.container}" if spec.video else stem))
-            if os.path.exists(first):
-                say(f"[{n}/{len(files)}] {name}: skipped (already done)")
-                continue
-        say(f"[{n}/{len(files)}] {name}")
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if spec.formats:
+            return os.path.join(outdir, stem + formats.FORMATS[spec.formats[0]].ext)
+        return os.path.join(outdir, f"{stem}_captioned.{spec.video.container}" if spec.video else stem + ".sicap")
+
+    def run_one(label: str, path: str) -> bool:
+        """Caption one file; False when it failed."""
+        name = os.path.basename(path)
+        if skip_existing and os.path.exists(first_output(path)):
+            if not a.watch:
+                say(f"[{label}] {name}: skipped (already done)")
+            return True
+        say(f"[{label}] {name}")
         shown = [("", -1)]
         began = time.time()
 
@@ -242,9 +251,8 @@ def main(argv: List[str]) -> int:
         try:
             res = pipeline.process_file(job, ffmpeg, path, spec, progress)
         except (engine.EngineError, OSError) as e:
-            failed += 1
             say("    FAILED: " + str(e).replace("\n\n", "\n").replace("\n", "\n            "))
-            continue
+            return False
         say(f"    {len(res.cues)} captions in {time.time() - began:.0f} s")
         for w in res.written:
             say(f"    wrote {w}")
@@ -255,6 +263,38 @@ def main(argv: List[str]) -> int:
             if a.check:
                 for i in res.issues:
                     say(f"      #{i.index + 1}  {i.message}")
+        return True
+
+    for n, path in enumerate(files, 1):
+        if not run_one(f"{n}/{len(files)}", path):
+            failed += 1
+    if a.watch:
+        folders = [os.path.abspath(i) for i in a.inputs if os.path.isdir(i)]
+        if not folders:
+            say("--watch needs at least one folder.")
+            return 2
+        say(f"Watching {len(folders)} folder(s) every {max(2, a.interval)} s. Close this window or press Ctrl+C to stop.")
+        tried, sizes = set(os.path.abspath(f) for f in files), {}
+        try:
+            while True:
+                time.sleep(max(2, a.interval))
+                for path in _collect(folders):
+                    path = os.path.abspath(path)
+                    if path in tried:
+                        continue
+                    try:
+                        size = os.path.getsize(path)
+                        if not size or sizes.get(path) != size:   # new or still being copied
+                            sizes[path] = size
+                            continue
+                        open(path, "rb").close()
+                    except OSError:
+                        continue
+                    tried.add(path)
+                    if not run_one(time.strftime("%H:%M"), path):
+                        failed += 1
+        except KeyboardInterrupt:
+            say("Stopped watching.")
     say(f"Finished: {len(files) - failed} ok, {failed} failed")
     if log:
         log.close()

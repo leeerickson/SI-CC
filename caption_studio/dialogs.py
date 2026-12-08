@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from typing import List
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -43,6 +43,9 @@ class BatchDialog(QDialog):
         self.resize(860, 520)
         self.setAcceptDrops(True)
         self.files: List[str] = []
+        self.folders: List[str] = []        # folders that were added whole (for watching)
+        self.sizes = {}                     # new file -> size at the last look, to wait for copies to finish
+        self.attempted = set()
         self.task = None
         self.current = -1
         lay = QVBoxLayout(self)
@@ -67,6 +70,12 @@ class BatchDialog(QDialog):
         row.addWidget(self.chk_skip)
         row.addWidget(self.chk_project)
         lay.addLayout(row)
+        self.chk_watch = QCheckBox("Keep watching the added folders and caption new files as they arrive")
+        self.chk_watch.setToolTip("Leave this window open. A new file is started once it has finished copying.")
+        self.chk_watch.toggled.connect(self.watch_toggled)
+        lay.addWidget(self.chk_watch)
+        self.watch_timer = QTimer(self)
+        self.watch_timer.timeout.connect(self.watch_tick)
 
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["FILE", "STATUS"])
@@ -124,6 +133,8 @@ class BatchDialog(QDialog):
     def add_paths(self, paths: List[str]):
         for path in paths:
             if os.path.isdir(path):
+                if os.path.normpath(path) not in self.folders:
+                    self.folders.append(os.path.normpath(path))
                 self.add_paths([os.path.join(path, n) for n in sorted(os.listdir(path))
                                 if os.path.splitext(n)[1].lower() in MEDIA_EXT and "_captioned" not in n])
             elif os.path.splitext(path)[1].lower() in MEDIA_EXT:
@@ -156,6 +167,8 @@ class BatchDialog(QDialog):
 
     def clear(self):
         self.files.clear()
+        self.folders.clear()
+        self.attempted.clear()
         self.table.setRowCount(0)
         self.refresh()
 
@@ -193,27 +206,76 @@ class BatchDialog(QDialog):
             b.setEnabled(not busy)
         self.btn_start.setVisible(not busy)
         self.btn_start.setEnabled(bool(self.files))
+        self.chk_watch.setEnabled(bool(self.folders))
         self.btn_stop.setVisible(busy)
         self.bar.setVisible(busy)
         if not busy and not self.lbl_status.text():
             self.lbl_status.setText(f"{len(self.files)} file(s)" if self.files else "")
 
-    def start(self):
+    def watching(self) -> bool:
+        return self.chk_watch.isChecked() and bool(self.folders)
+
+    def watch_toggled(self, on: bool):
+        if on and self.folders:
+            self.watch_timer.start(5000)
+            if not self.running():
+                self.lbl_status.setText(f"Watching {len(self.folders)} folder(s)")
+        else:
+            self.watch_timer.stop()
+
+    def watch_tick(self):
+        """Look for new files in the watched folders; start them once they stop growing."""
+        if self.running() or not self.watching():
+            return
+        ready = []
+        for folder in self.folders:
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                continue
+            for n in names:
+                path = os.path.normpath(os.path.join(folder, n))
+                if (os.path.splitext(n)[1].lower() not in MEDIA_EXT or "_captioned" in n
+                        or path in self.files):
+                    continue
+                try:
+                    size = os.path.getsize(path)
+                    if size and self.sizes.get(path) == size:
+                        open(path, "rb").close()              # still locked by the copy = not ready
+                        ready.append(path)
+                    self.sizes[path] = size
+                except OSError:
+                    pass
+        if ready:
+            self.add_paths(ready)
+        if any(f not in self.attempted for f in self.files):
+            self.start(quiet=True)
+
+    def start(self, quiet: bool = False):
         from .app import Task
         win = self.win
         spec = win.current_spec()
+        problem = ""
         if not spec.formats and not spec.video:
-            QMessageBox.information(self, "Batch queue", "Choose at least one caption file format or a "
-                                    "captioned video option in the main window first.")
-            return
-        if not os.path.isfile(spec.whisper.model):
-            QMessageBox.information(self, "Batch queue", "Choose a Whisper model in the main window first.")
+            problem = ("Choose at least one caption file format or a captioned video option in the "
+                       "main window first.")
+        elif not os.path.isfile(spec.whisper.model):
+            problem = "Choose a Whisper model in the main window first."
+        if problem:
+            self.chk_watch.setChecked(False)
+            if quiet:
+                self.lbl_status.setText(problem)
+            else:
+                QMessageBox.information(self, "Batch queue", problem)
             return
         spec.project = self.chk_project.isChecked()
-        skip = self.chk_skip.isChecked()
+        skip = self.chk_skip.isChecked() or quiet
         files, ffmpeg = list(self.files), win.ffmpeg_path
+        todo = [f not in self.attempted for f in files] if quiet else [True] * len(files)
+        self.attempted.update(files)
         for r in range(len(files)):
-            self.set_status(r, "Waiting", theme.MUTED)
+            if todo[r]:
+                self.set_status(r, "Waiting", theme.MUTED)
 
         def first_output(path: str) -> str:
             outdir = spec.outdir or os.path.dirname(path)
@@ -226,6 +288,8 @@ class BatchDialog(QDialog):
             done = failed = 0
             for i, path in enumerate(files):
                 job.check()
+                if not todo[i]:
+                    continue
                 if skip and os.path.exists(first_output(path)):
                     live((i, "skip", "Already done"))
                     continue
@@ -271,6 +335,10 @@ class BatchDialog(QDialog):
                 self.bar.setValue(int(msg[3] * 1000))
 
     def finish(self, text: str):
+        if self.watching() and text != "Stopped":
+            text += f"  ·  watching {len(self.folders)} folder(s)"
+        elif text == "Stopped":
+            self.chk_watch.setChecked(False)
         self.lbl_status.setText(text)
         self.refresh()
 
@@ -280,6 +348,7 @@ class BatchDialog(QDialog):
             self.task.job.cancel()
 
     def done(self, code):
+        self.watch_timer.stop()
         if self.running():
             self.task.job.cancel()
             self.task.wait(5000)
@@ -338,6 +407,10 @@ class CheckDialog(QDialog):
         self.lbl = QLabel("")
         self.lbl.setObjectName("Stat")
         foot.addWidget(self.lbl, 1)
+        self.btn_fix = _tool("Fix all", self.fix_all,
+                             "Re-wrap or split captions that are too wide, trim overlaps, and stretch or merge "
+                             "captions that are too short or too fast. Undo with Ctrl+Z.")
+        foot.addWidget(self.btn_fix)
         foot.addWidget(_tool("Check again", self.run))
         b = QPushButton("Close")
         b.clicked.connect(self.close)
@@ -368,9 +441,27 @@ class CheckDialog(QDialog):
             self.table.setItem(r, 0, n)
             self.table.setItem(r, 1, QTableWidgetItem(i.message))
         self.table.blockSignals(False)
+        self.btn_fix.setEnabled(bool(self.issues) and not self.win.busy())
         captions = len({i.index for i in self.issues})
         self.lbl.setText(f"{len(self.issues)} problem(s) in {captions} of {len(self.win.cues)} captions"
                          if self.issues else f"All {len(self.win.cues)} captions pass.")
+
+    def fix_all(self):
+        win = self.win
+        if win.busy() or not self.issues:
+            return
+        before = len(self.issues)
+        win.record_history(force=True)
+        win.cues = cuemod.fix_issues(win.cues, self.options())
+        win.refresh_table()
+        win.update_state()
+        win.record_history(force=True)
+        self.run()
+        left = len(self.issues)
+        note = f"Fixed {before - left} of {before} problem(s)."
+        if left:
+            note += f"  {left} left to fix by hand (usually reading rate with no free time around the caption)."
+        self.lbl.setText(note)
 
     def jump(self):
         rows = self.table.selectionModel().selectedRows()

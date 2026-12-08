@@ -45,14 +45,19 @@ address (not to one computer) and works offline. Get one from the
   (also per caption, to keep one off a lower-third graphic).
 - **Edit** text and timing against a video preview and a waveform timeline: drag a caption
   to move it, drag its edge to retime it. Find and replace across all captions.
+  Undo and redo (Ctrl+Z / Ctrl+Y) for every change.
+- **Speaker marks**: Ctrl+G puts `>>` in front of a caption for a change of speaker;
+  Ctrl+Shift+G adds a name (`>> ANNA: ...`).
 - **Check** captions against delivery rules: reading rate, line length, time on screen,
-  overlaps, gaps, characters CEA-608 cannot show.
+  overlaps, gaps, characters CEA-608 cannot show. **Fix all** re-wraps or splits captions
+  that are too wide, trims overlaps, and stretches or merges captions that are too short.
 - **Export caption files**: SRT, WebVTT, SCC, MCC, TTML, ASS, SBV, plain text.
 - **Make a captioned video**:
   - embedded **CEA-608 / CEA-708** captions (A/53 SEI in H.264 or HEVC), with or without re-encoding
   - a soft subtitle track
   - burned-in captions
 - **Batch queue**: drop in a folder and let it transcribe and export every file unattended.
+  It can keep watching the folder and caption new files as they arrive.
 - **Projects**: save a job (`.sicap`) and reopen it later; unsaved work is recovered after a crash.
 
 ## Command line
@@ -62,6 +67,7 @@ Any of the output options runs the job without opening the window:
 ```
 "SI Caption Studio.exe" video.mp4 --srt --scc --embed
 "SI Caption Studio.exe" D:\Recital --formats srt,vtt --outdir D:\Captions --skip-existing
+"SI Caption Studio.exe" D:\Incoming --srt --embed --watch
 "SI Caption Studio.exe" video.mp4 --captions fixed.srt --embed --rollup 3
 "SI Caption Studio.exe" --help
 ```

@@ -5,6 +5,7 @@ import bisect
 import os
 import sys
 import tempfile
+import time
 import traceback
 from fractions import Fraction
 from typing import List, Optional
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
 from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine, formats, pipeline,
                project, theme, timeline)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
-                   parse_rules, reflow, replace_text, shift)
+                   parse_rules, reflow, replace_text, set_speaker, shift)
 from .licensing import LIC
 from .silicense_qt import LicenseDialog, enforce
 
@@ -615,6 +616,12 @@ class MainWindow(QMainWindow):
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave)
         self.autosave_timer.start(20000)
+        self.history = [self._snapshot()]   # undo steps: every state the captions have been in
+        self.hist_i = 0
+        self.hist_typing = None             # (caption, time) of the last text-only step
+        self.history_timer = QTimer(self)
+        self.history_timer.timeout.connect(self.record_history)
+        self.history_timer.start(400)
 
     # ------------------------------------------------------------ building
 
@@ -891,16 +898,29 @@ class MainWindow(QMainWindow):
             tb.addWidget(b)
             return b
 
+        self.btn_undo = tool("↶", "Undo the last change to the captions (Ctrl+Z)", self.undo)
+        self.btn_redo = tool("↷", "Redo (Ctrl+Y)", self.redo)
+        self.btn_undo.setEnabled(False)
+        self.btn_redo.setEnabled(False)
         self.tool_buttons = [
             tool("＋ Add", "Add a caption at the playhead", self.add_cue),
             tool("Delete", "Delete the selected captions (Del)", self.delete_cues),
             tool("Split", "Split the caption at the text cursor", self.split_cue),
             tool("Merge", "Merge the caption with the next one", self.merge_cue),
-            tool("Shift times…", "Move all captions earlier or later", self.shift_all),
+            tool("Shift…", "Move all captions earlier or later", self.shift_all),
+            tool("Speaker", "Mark the selected captions as a change of speaker", lambda: None),
             tool("Replace…", "Find and replace text in all captions (Ctrl+H)", self.find_replace),
             tool("Check…", "List captions that break delivery rules (reading rate, length, overlaps)",
                  self.open_check),
         ]
+        self.btn_speaker = self.tool_buttons[5]
+        self.btn_speaker.clicked.disconnect()
+        sm = QMenu(self.btn_speaker)
+        sm.addAction("New speaker  >>\tCtrl+G", lambda: self.mark_speaker(""))
+        sm.addAction("Speaker name…\tCtrl+Shift+G", self.name_speaker)
+        sm.addSeparator()
+        sm.addAction("Remove the mark", lambda: self.mark_speaker(None))
+        self.btn_speaker.setMenu(sm)
         tb.addStretch()
         self.lbl_stats = QLabel("")
         self.lbl_stats.setObjectName("Stat")
@@ -1077,6 +1097,11 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+E"), self, self.start_export)
         QShortcut(QKeySequence("Ctrl+S"), self, self.save_project)
         QShortcut(QKeySequence("Ctrl+H"), self, self.find_replace)
+        QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
+        QShortcut(QKeySequence("Ctrl+G"), self, lambda: self.mark_speaker(""))
+        QShortcut(QKeySequence("Ctrl+Shift+G"), self, self.name_speaker)
         QShortcut(QKeySequence("Ctrl+Space"), self, self.toggle_play)
         d = QShortcut(QKeySequence(Qt.Key_Delete), self.table, self.delete_cues)
         d.setContext(Qt.WidgetShortcut)
@@ -1370,6 +1395,8 @@ class MainWindow(QMainWindow):
             self.saved_state = None
         self.timeline.set_media(info.duration)
         self.refresh_table()
+        if not keep_captions:
+            self.reset_history()
         if self.player:
             self.player.setSource(QUrl.fromLocalFile(path))
             self.player.pause()
@@ -1596,7 +1623,7 @@ class MainWindow(QMainWindow):
         over = sum(1 for c in self.cues if any(len(l) > mc for l in c.lines) or len(c.lines) > ml)
         text = f"{n} captions"
         if over:
-            text += f"  ·  <span style='color:{theme.WARN}'>{over} over the line limit</span>"
+            text += f"  ·  <span style='color:{theme.WARN}'>{over} too wide</span>"
         self.lbl_stats.setText(text)
 
     def selected_rows(self) -> List[int]:
@@ -1781,6 +1808,94 @@ class MainWindow(QMainWindow):
             self.refresh_table()
             self.update_state()
 
+    # ------------------------------------------------------------ undo
+
+    def _snapshot(self):
+        return tuple((c.start, c.end, c.text, c.position) for c in self.cues)
+
+    def reset_history(self):
+        self.history, self.hist_i, self.hist_typing = [self._snapshot()], 0, None
+        self._history_buttons()
+
+    def _history_buttons(self):
+        self.btn_undo.setEnabled(self.hist_i > 0 and not self.busy())
+        self.btn_redo.setEnabled(self.hist_i < len(self.history) - 1 and not self.busy())
+
+    def record_history(self, force: bool = False):
+        """Notice a change to the captions and keep it as an undo step (runs a few times a second)."""
+        if self.busy() or (not force and QApplication.mouseButtons() != Qt.NoButton):
+            return
+        snap, cur = self._snapshot(), self.history[self.hist_i]
+        if snap == cur:
+            return
+        changed = [i for i, (a, b) in enumerate(zip(snap, cur)) if a != b] if len(snap) == len(cur) else []
+        typing = len(changed) == 1 and snap[changed[0]][:2] == cur[changed[0]][:2]
+        now = time.monotonic()
+        last = self.hist_typing
+        if (typing and last and last[0] == changed[0] and now - last[1] < 1.5
+                and 0 < self.hist_i == len(self.history) - 1):
+            self.history[self.hist_i] = snap                  # same burst of typing: one step
+        else:
+            del self.history[self.hist_i + 1:]
+            self.history.append(snap)
+            del self.history[:-200]
+            self.hist_i = len(self.history) - 1
+        self.hist_typing = (changed[0], now) if typing else None
+        self._history_buttons()
+
+    def _restore(self, step: int):
+        if self.busy():
+            return
+        self.record_history(force=True)
+        i = self.hist_i + step
+        if not (0 <= i < len(self.history)):
+            return
+        row = self.current_row()
+        self.hist_i, self.hist_typing = i, None
+        self.cues = [Cue(*t) for t in self.history[i]]
+        self.refresh_table()
+        if self.cues and row >= 0:
+            self.table.selectRow(min(row, len(self.cues) - 1))
+        self.update_state()
+        self._history_buttons()
+        self.set_status(("Undo" if step < 0 else "Redo") + f"  ·  {len(self.cues)} captions")
+
+    def undo(self):
+        self._restore(-1)
+
+    def redo(self):
+        self._restore(1)
+
+    # ------------------------------------------------------------ speakers
+
+    def mark_speaker(self, name):
+        """Put >> (and a name) in front of the selected captions; None takes it off."""
+        rows = [r for r in self.selected_rows() if r < len(self.cues)]
+        if not rows or self.busy():
+            return
+        for r in rows:
+            self.cues[r].text = set_speaker(self.cues[r].text, name, self.spn_chars.value())
+        self.refresh_table()
+        self.table.clearSelection()
+        mode = self.table.selectionMode()
+        self.table.setSelectionMode(QAbstractItemView.MultiSelection)
+        for r in rows:
+            self.table.selectRow(r)
+        self.table.setSelectionMode(mode)
+        self.stage._text = None
+        self.on_position(int(self.position() * 1000))
+
+    def name_speaker(self):
+        if not self.selected_rows() or self.busy():
+            return
+        known = [n for n in (self.settings.value("speakers", "") or "").split("\n") if n]
+        name, ok = QInputDialog.getItem(self, "Speaker name", "Name shown in front of the caption:", known, 0, True)
+        name = name.strip().rstrip(":")
+        if not ok or not name:
+            return
+        self.settings.setValue("speakers", "\n".join([name] + [n for n in known if n != name][:11]))
+        self.mark_speaker(name)
+
     # ------------------------------------------------------------ projects
 
     def confirm_discard(self) -> bool:
@@ -1867,6 +1982,7 @@ class MainWindow(QMainWindow):
         self.project_path = "" if recovered else os.path.normpath(path)
         self.refresh_table()
         self.saved_state = None if recovered else self.state_key()
+        self.reset_history()
         self.set_status(("Recovered " if recovered else "Opened ") + f"{len(self.cues)} captions")
         self.update_state()
         return True
