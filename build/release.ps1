@@ -40,10 +40,12 @@ if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory -Force $work, $OutDir | Out-Null
 $ico = Join-Path $work "app.ico"
 & $py (Join-Path $PSScriptRoot "make_icon.py") $ico
+$splash = Join-Path (Split-Path $ico) "splash.png"
+& $py (Join-Path $PSScriptRoot "make_splash.py") $splash
 if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
 
 function Invoke-Build([string]$mode, [string]$dist) {
-    & $py -m PyInstaller --noconfirm --clean $mode --windowed --name $name --icon $ico `
+    & $py -m PyInstaller --noconfirm --clean $mode --windowed --name $name --icon $ico --splash $splash `
         --distpath $dist --workpath "$work\w$mode" --specpath "$work\w$mode" --log-level WARN `
         --paths $src --add-data "$src\fonts;fonts" --add-binary "$Ffmpeg;." `
         --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib `

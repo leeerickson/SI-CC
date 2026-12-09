@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine, formats, pipeline,
-               project, theme, timeline)
+               project, splash, theme, timeline, translate)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
                    parse_rules, reflow, replace_text, set_speaker, shift)
 from .licensing import LIC, PRO_FEATURES, edition, is_pro
@@ -554,9 +554,13 @@ class SettingsDialog(QDialog):
 
 # ---------------------------------------------------------------- main window
 
+STARTUP_STEPS = 10      # items the start-up screen counts: 2 in main() and 8 in MainWindow
+
+
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, progress=None):
         super().__init__()
+        self._startup = progress or (lambda status: None)   # tells the start-up screen what is being done
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(theme.app_icon())
         self.resize(1480, 900)
@@ -593,6 +597,7 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+        self._startup("Building the window")
         outer.addWidget(self._build_header())
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
@@ -606,13 +611,22 @@ class MainWindow(QMainWindow):
         outer.addWidget(split, 1)
         outer.addWidget(self._build_footer())
 
+        self._startup("Starting the video player")
         self._init_player()
         self._shortcuts()
+        self._startup("Loading your settings")
         self._load_options()
         self.detect_tools()
+        self._startup("Looking for translation models")
+        model = translate.best_installed()
+        self.btn_translate.setToolTip(
+            "Translate the captions into another language on this computer (Pro)\n"
+            + (f"Model installed: {model.label}" if model else "The model is downloaded the first time you use it"))
+        self._startup("Preparing the caption editor")
         self.refresh_table()
         self.update_state()
         self.saved_state = self.state_key()
+        self._startup = lambda status: None             # later re-checks are not part of start-up
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave)
         self.autosave_timer.start(20000)
@@ -1212,6 +1226,7 @@ class MainWindow(QMainWindow):
         return folders
 
     def detect_tools(self):
+        self._startup("Checking FFmpeg and Whisper")
         cands = engine.find_ffmpeg([self.ffmpeg_custom] if self.ffmpeg_custom else [])
         self.caps = engine.Capabilities()
         fallback = None
@@ -1240,6 +1255,7 @@ class MainWindow(QMainWindow):
             chip.style().polish(chip)
 
         # models: next to ffmpeg, next to the app, plus the remembered one
+        self._startup("Looking for Whisper models")
         saved = self.settings.value("model", "") or ""
         models = engine.find_models(self.model_folders())
         if saved and os.path.isfile(saved) and saved not in models:
@@ -1255,6 +1271,7 @@ class MainWindow(QMainWindow):
             self.cmb_model.setCurrentIndex(i)
 
         # encoders
+        self._startup("Checking video encoders")
         want = self.settings.value("encoder", "copy")
         self.cmb_encoder.blockSignals(True)
         self.cmb_encoder.clear()
@@ -2245,12 +2262,23 @@ def apply_theme(app: QApplication) -> None:
     app.setStyleSheet(theme.stylesheet(theme.write_glyphs(tempfile.gettempdir())))
 
 
+def close_unpack_screen():
+    """The packaged program shows a still picture while it unpacks; take it down."""
+    try:
+        import pyi_splash
+        pyi_splash.close()
+    except Exception:
+        pass
+
+
 def main():
     try:                                    # own taskbar icon instead of Python's
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StreamingIdiot.SICaptionStudio")
     except Exception:
         pass
+    if cli.wants_cli(sys.argv[1:]) or "--self-update" in sys.argv[1:]:
+        close_unpack_screen()
     if cli.wants_cli(sys.argv[1:]):         # command-line mode: no window
         sys.exit(cli.main(sys.argv[1:]))
     if "--self-update" in sys.argv[1:]:     # update without the window, then start the new version
@@ -2267,11 +2295,20 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(theme.app_icon())
     app.setStyle("Fusion")
+    theme.load_fonts()
+    screen = splash.Splash(VERSION, STARTUP_STEPS)
+    screen.show()
+    close_unpack_screen()
+    screen.step("Loading fonts and theme")
     apply_theme(app)
+    screen.step("Checking your registration")
+    if not LIC.status().licensed:           # the registration window comes up: step aside for it
+        screen.hide()
     if enforce(LIC, APP_NAME) is None:      # trial over and not registered
         sys.exit(0)
-    win = MainWindow()
-    win.show()
+    screen.show()
+    win = MainWindow(screen.step)
+    screen.finish(win)
     QTimer.singleShot(4000, win.check_for_update)
     args = [a for a in sys.argv[1:] if os.path.isfile(a)]
     if args and args[0].lower().endswith(project.EXT):

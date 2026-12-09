@@ -20,9 +20,11 @@ if (-not (Test-Path $Ffmpeg)) { throw "ffmpeg not found: $Ffmpeg" }
 New-Item -ItemType Directory -Force $work | Out-Null
 $ico = Join-Path $work "app.ico"
 & $py (Join-Path $PSScriptRoot "make_icon.py") $ico
+$splash = Join-Path (Split-Path $ico) "splash.png"
+& $py (Join-Path $PSScriptRoot "make_splash.py") $splash
 if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
 
-& $py -m PyInstaller --noconfirm --clean --onefile --windowed --name $name --icon $ico `
+& $py -m PyInstaller --noconfirm --clean --onefile --windowed --name $name --icon $ico --splash $splash `
     --distpath $OutDir --workpath $work --specpath $work `
     --paths $src --add-data "$src\fonts;fonts" --add-binary "$Ffmpeg;." `
     --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib `
