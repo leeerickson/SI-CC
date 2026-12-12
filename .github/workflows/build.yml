@@ -1,0 +1,182 @@
+# Builds SI Caption Studio on GitHub's Windows machine with build\release.ps1 and signs it with
+# Azure Artifact Signing (the StreamingIdiot account, the same one StreamScope and Makito-Helper use).
+#   Push a tag v<version> (matching __version__ in caption_studio\__init__.py): builds, signs and attaches
+#   SI-Caption-Studio-<version>-Setup.exe and -Portable.zip to that release. A release you already drafted
+#   on github.com keeps its notes.
+#   Actions > Build > Run workflow: builds and signs, and keeps both files as artifacts of the run.
+#   Pull requests: build only, no signing.
+# Signed: the program in the portable zip, the program the installer installs, and the installer itself.
+name: Build
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write    # publishing releases
+  id-token: write    # Azure sign-in for Artifact Signing (OIDC, no stored secret)
+
+jobs:
+  build:
+    runs-on: windows-latest
+    environment: signing   # Azure trusts this repository's "signing" environment (federated credential)
+    env:
+      # Azure Artifact Signing. These are identifiers, not secrets: only a workflow in this repository can sign with them.
+      AZURE_TENANT_ID: '9460eb0f-71c4-4ac0-a6d5-b90828bfcc91'
+      AZURE_SUBSCRIPTION_ID: '1013c898-eebc-421b-bbbc-ae462bdfe177'
+      AZURE_CLIENT_ID: '1cd4d038-65ba-4cba-80b1-7e37b579ea1a'
+      AZURE_SIGNING_ENDPOINT: 'https://eus.codesigning.azure.net/'
+      AZURE_SIGNING_ACCOUNT: 'StreamingIdiot'
+      AZURE_SIGNING_PROFILE: 'recital-show-player'
+      SIGN: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path caption_studio\__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          "VERSION=$v" >> $env:GITHUB_ENV
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match __version__ = `"$v`" in caption_studio\__init__.py"
+          }
+
+      - name: Install Python packages and Inno Setup
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r build\requirements.txt
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      # The same FFmpeg the app's Settings > Update FFmpeg installs: gyan.dev's latest stable full build (has Whisper)
+      - name: Fetch FFmpeg (gyan.dev full build)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = gh api "repos/GyanD/codexffmpeg/releases/latest" | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -like '*-full_build.zip' } | Select-Object -First 1
+          "FFmpeg $($rel.tag_name): $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg.zip
+          if ($asset.digest -like 'sha256:*') {
+            $h = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+            if ("sha256:$h" -ne $asset.digest) { throw "FFmpeg download checksum mismatch" }
+          }
+          Expand-Archive ffmpeg.zip -DestinationPath ffx
+          $exe = Get-ChildItem ffx -Recurse -Filter ffmpeg.exe | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          New-Item -ItemType Directory -Force ff | Out-Null
+          Copy-Item $exe.FullName ff\ffmpeg.exe
+          $filters = & ff\ffmpeg.exe -hide_banner -filters
+          if (-not ($filters -match '\bwhisper\b')) { throw "This FFmpeg build has no Whisper filter" }
+
+      - name: Build the programs
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen   # the icon and splash are drawn with Qt; no screen on the runner
+        run: |
+          .\build\release.ps1 -Stage build -OutDir "$PWD\dist" -Ffmpeg "$PWD\ff\ffmpeg.exe"
+          # the files to sign, one full path per line (the names have spaces)
+          Set-Content sign-list.txt -Encoding utf8 -Value @(
+            "$PWD\dist\stage\portable\SI Caption Studio.exe",
+            "$PWD\dist\stage\onedir\SI Caption Studio\SI Caption Studio.exe")
+
+      # Code signing with Azure Artifact Signing (publicly trusted; passes SmartScreen / Smart App Control).
+      # Until Azure trusts this repository (see docs/SIGNING.md) the sign-in fails and the build is left unsigned.
+      - name: Azure sign-in (OIDC)
+        id: azure
+        if: env.SIGN == 'true'
+        continue-on-error: true
+        uses: azure/login@v3
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign the programs (Azure Artifact Signing)
+        if: steps.azure.outcome == 'success'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ env.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.AZURE_SIGNING_PROFILE }}
+          files-catalog: ${{ github.workspace }}\sign-list.txt
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: SI Caption Studio
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+
+      - name: Make the zip and the installer
+        shell: pwsh
+        run: .\build\release.ps1 -Stage package -OutDir "$PWD\dist"
+
+      - name: Sign the installer (Azure Artifact Signing)
+        if: steps.azure.outcome == 'success'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ env.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\SI-Caption-Studio-${{ env.VERSION }}-Setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: SI Caption Studio Setup
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+
+      - name: Check the signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $files = "dist\stage\portable\SI Caption Studio.exe", "dist\stage\onedir\SI Caption Studio\SI Caption Studio.exe", "dist\SI-Caption-Studio-$env:VERSION-Setup.exe"
+          $bad = 0
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f
+            "$f  $($s.Status)  $($s.SignerCertificate.Subject)"
+            "- $(Split-Path $f -Leaf): $($s.Status)" >> $env:GITHUB_STEP_SUMMARY
+            if ($s.Status -ne 'Valid') { $bad++ }
+          }
+          if ('${{ steps.azure.outcome }}' -eq 'success') { if ($bad) { throw "$bad file(s) not validly signed" } }
+          else { "::warning::Not signed: Azure sign-in failed. Run the Azure setup in docs/SIGNING.md once." }
+
+      - name: Publish the release (version tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = "dist\SI-Caption-Studio-$env:VERSION-Setup.exe", "dist\SI-Caption-Studio-$env:VERSION-Portable.zip"
+          # a release drafted on github.com already exists: attach the files and keep its notes
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload $env:GITHUB_REF_NAME @files --clobber }
+          else { gh release create $env:GITHUB_REF_NAME @files --title "SI Caption Studio $env:VERSION" --notes "SI Caption Studio $env:VERSION" }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: SI-Caption-Studio
+          retention-days: 7
+          compression-level: 0
+          path: |
+            dist/SI-Caption-Studio-*-Setup.exe
+            dist/SI-Caption-Studio-*-Portable.zip
