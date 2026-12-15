@@ -576,11 +576,17 @@ class TranslateDialog(QDialog):
         form.addRow("From", self.src)
         form.addRow("To", self.dst)
         form.addRow("Model", self.model)
+        self.where = QComboBox()
+        self.where.addItem("Beside the captions, as the second language", "beside")
+        self.where.addItem("Replace the captions", "replace")
+        self.where.setCurrentIndex(max(0, self.where.findData(s.value("translate_where", "beside"))))
+        form.addRow("Put it", self.where)
         lay.addLayout(form)
         self.note = _muted("")
         lay.addWidget(self.note)
-        lay.addWidget(_muted("The translation replaces the captions in the editor, with the same timing. "
-                             "Ctrl+Z brings the original back; save or export the original first if you want both."))
+        self.where_note = _muted("")
+        lay.addWidget(self.where_note)
+        self.where.currentIndexChanged.connect(self.describe)
         foot = QHBoxLayout()
         self.lbl = QLabel("")
         self.lbl.setObjectName("Stat")
@@ -620,6 +626,11 @@ class TranslateDialog(QDialog):
     def describe(self, *_):
         m = self.chosen()
         self.note.setText(m.note + ("" if translate.installed(m) else "  It is downloaded when you press Translate."))
+        self.where_note.setText(
+            "The captions stay as they are. The translation goes in its own column next to them, where you can "
+            "correct it, and is exported as the second language." if self.where.currentData() == "beside" else
+            "The translation replaces the captions in the editor, with the same timing. "
+            "Ctrl+Z brings the original back.")
 
     def running(self) -> bool:
         return bool(self.task and self.task.isRunning())
@@ -638,6 +649,7 @@ class TranslateDialog(QDialog):
         cues = [cuemod.Cue(c.start, c.end, c.text, c.position) for c in win.cues]
         chars, lines = win.spn_chars.value(), win.spn_lines.value()
         keep, gpu = win.keep_terms(), win.offer_gpu()
+        beside = self.where.currentData() == "beside"
 
         def work(job, progress, live):
             if not translate.installed(m):
@@ -645,14 +657,16 @@ class TranslateDialog(QDialog):
             if gpu:
                 translate.download_gpu(job, progress)
             progress("Loading the translation model", None)
+            if beside:                       # one text per caption, 608 rows hold 32 characters
+                return translate.translate_second(job, m, cues, src, dst, min(32, chars), progress, keep)
             return translate.translate_cues(job, m, cues, src, dst, chars, progress, lines, keep)
 
         self.task = Task(work, self)
         self.task.progress.connect(self.on_progress)
-        self.task.finished_ok.connect(lambda out: self.finish(out, dst, m))
+        self.task.finished_ok.connect(lambda out: self.finish(out, dst, m, beside))
         self.task.failed.connect(self.fail)
         self.task.cancelled.connect(lambda: self.fail(""))
-        for w in (self.src, self.dst, self.model, self.btn_go):
+        for w in (self.src, self.dst, self.model, self.where, self.btn_go):
             w.setEnabled(False)
         self.btn_close.setText("Cancel")
         self.bar.show()
@@ -665,7 +679,7 @@ class TranslateDialog(QDialog):
             self.bar.setValue(int(frac * 1000))
 
     def fail(self, message: str):
-        for w in (self.src, self.dst, self.model, self.btn_go):
+        for w in (self.src, self.dst, self.model, self.where, self.btn_go):
             w.setEnabled(True)
         self.btn_close.setText("Close")
         self.bar.hide()
@@ -675,11 +689,25 @@ class TranslateDialog(QDialog):
         if message:
             QMessageBox.warning(self, "Translate captions", message)
 
-    def finish(self, out, dst: str, m):
+    def finish(self, out, dst: str, m, beside: bool = False):
         win = self.win
         win.settings.setValue("translate_to", dst)
         win.settings.setValue("translate_model", m.key)
+        win.settings.setValue("translate_where", "beside" if beside else "replace")
         win.record_history(force=True)
+        if beside:
+            if len(out) == len(win.cues):
+                for c, text in zip(win.cues, out):
+                    c.text2 = text
+            win.set_second(dst)
+            win.refresh_table()
+            win.update_state()
+            win.record_history(force=True)
+            win.set_status(f"Translated {len(out)} captions to {translate.language_name(dst)}, beside the "
+                           "originals  ·  check them in the table  ·  Ctrl+Z to go back")
+            self.task = None
+            self.accept()
+            return
         win.cues = out
         win.raw_cues = [cuemod.Cue(c.start, c.end, c.text, c.position) for c in out]
         win.raw_words = False
