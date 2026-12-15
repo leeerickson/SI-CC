@@ -23,7 +23,7 @@ MEDIA_EXT = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm", ".ts", ".mts", ".m
 
 # flags that switch the program into command-line mode
 _TRIGGERS = ("--help", "-h", "--version", "--formats", "--embed", "--soft", "--burn", "--outdir",
-             "--captions", "--project", "--check", "--watch", "--translate-to") + tuple("--" + k for k in formats.FORMATS)
+             "--captions", "--project", "--check", "--watch", "--translate-to", "--spanish") + tuple("--" + k for k in formats.FORMATS)
 
 
 def wants_cli(argv: List[str]) -> bool:
@@ -79,6 +79,9 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--translate-to", metavar="LIST",
                    help="also write caption files in these languages, e.g. es,fr (name.es.srt). "
                         "Needs a translation model downloaded in the app")
+    g.add_argument("--spanish", action="store_true",
+                   help="add Spanish as a second language: CC3 and 708 service 2 with --embed, a second "
+                        "track with --soft, in the MCC file, and name.es.* caption files")
     g.add_argument("--translate-from", metavar="CODE", help="language of the captions (default: --language, or en)")
     g = p.add_argument_group("formatting")
     g.add_argument("--chars", type=int, metavar="N", help="characters per line")
@@ -170,7 +173,7 @@ def build_spec(a, s) -> pipeline.Spec:
         keys = ["srt"]
     to = [c.strip().lower() for c in (a.translate_to or "").split(",") if c.strip()]
     src = (a.translate_from or ("en" if whisper.translate else whisper.language) or "en").lower()
-    if to:
+    if to or a.spanish:
         from . import translate
         if src not in translate.CODES:
             src = "en"
@@ -181,6 +184,7 @@ def build_spec(a, s) -> pipeline.Spec:
     return pipeline.Spec(whisper=whisper, reflow=reflow, rules=rules, formats=keys, video=video,
                          position=position, mode=mode, outdir=a.outdir or "", captions=a.captions or "",
                          project=a.project, translate_to=to, translate_from=src,
+                         second_lang="es" if a.spanish and src != "es" else "",
                          check=cuemod.CheckOptions(max_cps=float(s.value("check_cps", 20))))
 
 
@@ -198,12 +202,12 @@ def main(argv: List[str]) -> int:
             log.write(text + "\n")
             log.flush()
 
-    from .licensing import LIC
-    st = LIC.status()
-    if not st.allowed:
+    from . import licensing
+    from .licensing import LIC, is_pro
+    st = LIC.status() if licensing.ENABLED else None
+    if st and not st.allowed:
         say(st.message + " Open SI Caption Studio to register.")
         return 3
-    from .licensing import is_pro
     if not is_pro():
         say("The command line is part of the Pro edition. Open SI Caption Studio and use Register to upgrade.")
         return 3

@@ -13,11 +13,17 @@ LIC = LicenseManager(
     buy_label="Registration page", trial_days=30, tiers={1: "Standard", 2: "Pro"})
 
 
+# Registration is switched off while the app is being tested: no trial clock, no registration window,
+# and every feature is unlocked. Set this back to True to bring the trial and the editions back.
+ENABLED = False
+
 PRO_FEATURES = "the batch queue and watch folder, the command line, and translation into other languages"
 
 
 def edition() -> str:
     """'pro', 'standard', 'trial' (everything unlocked) or 'none' (trial over, not registered)."""
+    if not ENABLED:
+        return "pro"
     st = LIC.status()
     if st.licensed:
         return "pro" if st.tier >= 2 else "standard"

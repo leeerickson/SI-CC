@@ -339,6 +339,35 @@ class VideoOptions:
     align: str = "center"
     mode: str = "popon"             # popon | rollup2 | rollup3 (608/708 only)
     style: formats.AssStyle = field(default_factory=formats.AssStyle)
+    second: Optional[List[Cue]] = None      # second language: CC3, 708 service 2, second subtitle track
+    second_lang: str = "es"
+
+
+LANG3 = {"en": "eng", "es": "spa", "fr": "fra", "de": "deu", "pt": "por", "it": "ita"}   # ISO 639-2 for track tags
+LANG_TITLE = {"en": "English", "es": "Español", "fr": "Français", "de": "Deutsch", "pt": "Português",
+              "it": "Italiano"}
+
+
+def _subtitle_inputs(work: str, cues: List[Cue], opt: "VideoOptions", first_input: int):
+    """Subtitle files for the selectable tracks: (input args, map args, codec/metadata args)."""
+    sub_codec = _SUB_CODEC.get(opt.container)
+    if not (opt.soft_track and sub_codec):
+        return [], [], []
+    tracks = [("track.srt", cues, "en")]
+    if opt.second:
+        tracks.append(("track2.srt", opt.second, opt.second_lang))
+    inputs, maps, meta = [], [], ["-c:s", sub_codec]
+    for i, (name, rows, lang) in enumerate(tracks):
+        with open(os.path.join(work, name), "w", encoding="utf-8") as fh:
+            fh.write(formats.to_srt(rows, formats.ExportContext()))
+        inputs += ["-i", os.path.join(work, name)]
+        maps += ["-map", f"{first_input + i}:0"]
+        meta += [f"-metadata:s:s:{i}", f"language={LANG3.get(lang, 'und')}",
+                 f"-metadata:s:s:{i}", f"title={LANG_TITLE.get(lang, lang)}",
+                 f"-metadata:s:s:{i}", f"handler_name={LANG_TITLE.get(lang, lang)}"]
+    if len(tracks) > 1:
+        meta += ["-disposition:s:0", "default", "-disposition:s:1", "0"]
+    return inputs, maps, meta
 
 
 _SUB_CODEC = {"mp4": "mov_text", "mov": "mov_text", "mkv": "subrip"}
@@ -407,7 +436,8 @@ def _inject_and_mux(job: Job, ffmpeg: str, video: str, source: MediaInfo, cues: 
     deltas = [pts[order[i + 1]] - pts[order[i]] for i in range(len(order) - 1)]
     frame_dur = Fraction(int(median(deltas)) if deltas else 1) * tb or Fraction(1001, 30000)
     fps = 1 / frame_dur
-    builder = cea708.CcDataBuilder(cues, fps, opt.position, opt.align, opt.with_708, opt.mode)
+    builder = cea708.CcDataBuilder(cues, fps, opt.position, opt.align, opt.with_708, opt.mode,
+                                   second=opt.second)
     cc: List[bytes] = [b""] * len(pts)
     for rank, idx in enumerate(order):
         start = max(Fraction(0), pts[idx] * tb)
@@ -425,14 +455,10 @@ def _inject_and_mux(job: Job, ffmpeg: str, video: str, source: MediaInfo, cues: 
            "-i", source.path]
     maps = ["-map", "0:v:0", "-map", "1:a?"]
     codecs = ["-c", "copy"]
-    sub_codec = _SUB_CODEC.get(opt.container)
-    if opt.soft_track and sub_codec:
-        srt = os.path.join(work, "track.srt")
-        with open(srt, "w", encoding="utf-8") as fh:
-            fh.write(formats.to_srt(cues, formats.ExportContext()))
-        cmd += ["-i", srt]
-        maps += ["-map", "2:0"]
-        codecs += ["-c:s", sub_codec, "-metadata:s:s:0", "language=eng"]
+    sub_in, sub_maps, sub_meta = _subtitle_inputs(work, cues, opt, 2)
+    cmd += sub_in
+    maps += sub_maps
+    codecs += sub_meta
     cmd += maps + codecs + ["-map_metadata", "1"]
     if opt.container in ("mp4", "mov"):
         if tb.denominator < 2 ** 31:
@@ -512,13 +538,10 @@ def make_video(job: Job, ffmpeg: str, source: MediaInfo, cues: List[Cue], opt: V
         cmd = [ffmpeg, "-y", "-i", source.path]
         maps = ["-map", "0:v:0", "-map", "0:a?"]
         codecs = (["-c:v", "copy"] if encoder == "copy" else _encode_args(encoder, opt.quality)) + ["-c:a", "copy"]
-        sub_codec = _SUB_CODEC.get(opt.container)
-        if opt.soft_track and sub_codec:
-            with open(os.path.join(work, "track.srt"), "w", encoding="utf-8") as fh:
-                fh.write(formats.to_srt(cues, formats.ExportContext()))
-            cmd += ["-i", "track.srt"]
-            maps += ["-map", "1:0"]
-            codecs += ["-c:s", sub_codec, "-metadata:s:s:0", "language=eng"]
+        sub_in, sub_maps, sub_meta = _subtitle_inputs(work, cues, opt, 1)
+        cmd += sub_in
+        maps += sub_maps
+        codecs += sub_meta
         cmd += maps + vf + codecs
         if opt.container in ("mp4", "mov"):
             cmd += ["-movflags", "+faststart"]

@@ -167,6 +167,14 @@ def cue_units(cue: Cue, position: str = "bottom", align: str = "center") -> List
     return units
 
 
+def to_field2(slots: Dict[int, Pair]) -> Dict[int, Pair]:
+    """Re-address a channel-1 schedule for field 2, which makes it CC3 (the second language).
+
+    Only the miscellaneous control codes differ: 0x14 becomes 0x15 in field 2.
+    """
+    return {k: ((0x15, b) if a == 0x14 and 0x20 <= b <= 0x2F else (a, b)) for k, (a, b) in slots.items()}
+
+
 def rollup_rows(mode: str) -> int:
     """Number of rows for a roll-up mode name, or 0 for pop-on."""
     return {"rollup2": 2, "rollup3": 3, "rollup4": 4}.get(mode, 0)

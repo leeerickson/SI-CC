@@ -6,7 +6,7 @@ import html
 import uuid
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
 from . import cea608, cea708
 from .cues import Cue
@@ -20,6 +20,7 @@ class ExportContext:
     align: str = "center"           # center | left
     title: str = ""
     mode: str = "popon"             # popon | rollup2 | rollup3 (SCC and MCC only)
+    second: Optional[List[Cue]] = None   # second language: CC3 and 708 service 2 (MCC only)
 
 
 def _ts(t: float, sep: str = ",", hours: bool = True) -> str:
@@ -263,8 +264,9 @@ def to_mcc(cues: List[Cue], ctx: ExportContext) -> str:
     """MacCaption file carrying CEA-708 CDPs (with 608 compatibility bytes)."""
     rate = min(_MCC_RATES, key=lambda r: abs(r[0] - ctx.fps))
     fps, code, label, base, drop = rate
-    builder = cea708.CcDataBuilder(cues, fps, ctx.position, ctx.align, with_708=True, mode=ctx.mode)
-    last = max((c.end for c in cues), default=0.0)
+    builder = cea708.CcDataBuilder(cues, fps, ctx.position, ctx.align, with_708=True, mode=ctx.mode,
+                                   second=ctx.second)
+    last = max((c.end for c in list(cues) + list(ctx.second or [])), default=0.0)
     frames = max(ctx.frames, int(last * fps) + int(fps) + 1)
     now = datetime.datetime.now()
     lines = [

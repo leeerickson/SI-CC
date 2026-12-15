@@ -7,7 +7,7 @@ block is used for H.264/HEVC SEI (ATSC A/53) and for MCC caption files.
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import cea608
 from .cues import Cue
@@ -124,9 +124,9 @@ class DtvccEncoder:
         return ev
 
 
-def _packets(service_data: bytes, seq: int) -> Tuple[List[bytes], int]:
+def _packets(service_data: bytes, seq: int, service: int = 1) -> Tuple[List[bytes], int]:
     """Wrap service data in DTVCC channel packets (max 127 bytes payload)."""
-    blocks = _service_blocks(service_data)
+    blocks = _service_blocks(service_data, service)
     packets = []
     i = 0
     while i < len(blocks):
@@ -153,16 +153,27 @@ class CcDataBuilder:
     """Generates the cc_data constructs for every video frame."""
 
     def __init__(self, cues: List[Cue], fps: Fraction, position: str = "bottom",
-                 align: str = "center", with_708: bool = True, mode: str = "popon"):
+                 align: str = "center", with_708: bool = True, mode: str = "popon",
+                 second: Optional[List[Cue]] = None):
+        """``second`` is a second language: it goes out as CC3 (608 field 2) and 708 service 2."""
         self.fps = Fraction(fps)
         self.cc_count, self.n608 = rate_params(self.fps)
         self.slots: Dict[int, cea608.Pair] = cea608.schedule(cues, position, align, mode)
+        self.slots2: Dict[int, cea608.Pair] = {}
+        if second:
+            self.slots2 = cea608.to_field2(cea608.schedule(second, position, align, mode))
+        self.waiting2: List[int] = []     # field-2 slots still to send
         # DTVCC queue: (earliest time in seconds, channel packet)
         self.queue: List[Tuple[Fraction, bytes]] = []
         if with_708:
+            enc = DtvccEncoder(position, align, mode)
+            events = [(t, data, 1) for t, data in enc.events(cues)]
+            if second:
+                events += [(t, data, 2) for t, data in enc.events(second)]
+                events.sort(key=lambda e: e[0])          # stable: each service keeps its own order
             seq = 0
-            for t, data in DtvccEncoder(position, align, mode).events(cues):
-                pkts, seq = _packets(data, seq)
+            for t, data, service in events:
+                pkts, seq = _packets(data, seq, service)
                 when = Fraction(t).limit_denominator(100000)
                 for p in pkts:
                     self.queue.append((when, p))
@@ -185,7 +196,7 @@ class CcDataBuilder:
         out = bytearray()
         target = max(0, self._ceil(start / cea608.SLOT))
         first = target if self.next_slot is None else min(self.next_slot, target)
-        while first < target and first not in self.slots:
+        while first < target and first not in self.slots and first not in self.slots2:
             first += 1                             # skip idle time after a gap
         last = max(first, self._ceil(end / cea608.SLOT))
         last = min(last, first + 4)                # never flood a single frame
@@ -194,6 +205,14 @@ class CcDataBuilder:
         for slot in range(first, last):
             a, b = self.slots.get(slot, (0x00, 0x00))
             out += bytes([0xFC, cea608.parity(a), cea608.parity(b)])
+            n += 1
+            if self.slots2:
+                self.waiting2.append(slot)
+        # field 2 (CC3): one pair for every field-1 slot, in the 608 places this frame rate has left,
+        # and one extra construct when it would otherwise fall behind
+        while self.waiting2 and (n < self.n608 or len(self.waiting2) > 1):
+            a, b = self.slots2.get(self.waiting2.pop(0), (0x00, 0x00))
+            out += bytes([0xFD, cea608.parity(a), cea608.parity(b)])
             n += 1
         while n < self.n608:                       # field-2 nulls fill the rest
             out += bytes([0xFD, 0x80, 0x80])

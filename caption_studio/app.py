@@ -24,6 +24,7 @@ from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine,
                project, splash, theme, timeline, translate)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
                    parse_rules, reflow, replace_text, set_speaker, shift)
+from . import licensing
 from .licensing import LIC, PRO_FEATURES, edition, is_pro
 from .silicense_qt import LicenseDialog, enforce
 
@@ -679,7 +680,9 @@ class MainWindow(QMainWindow):
         self.btn_register = QPushButton()
         self.btn_register.clicked.connect(self.open_register)
         lay.addWidget(self.btn_register)
-        self.update_register_button()
+        self.btn_register.setVisible(licensing.ENABLED)     # registration is off while testing
+        if licensing.ENABLED:
+            self.update_register_button()
         return bar
 
     # ------------------------------------------------------------ registration
@@ -1061,6 +1064,15 @@ class MainWindow(QMainWindow):
         l2.addLayout(row708)
         l2.addWidget(self.chk_soft)
         l2.addWidget(self.chk_burn)
+        self.chk_second = QCheckBox("Add Spanish as a second language")
+        self.chk_second.setToolTip(
+            "Translates the captions into Spanish on this computer when you export, and adds them as:\n"
+            "•  CC3 beside the English CC1 in the embedded CEA-608 captions\n"
+            "•  service 2 beside service 1 in CEA-708\n"
+            "•  a second selectable subtitle track (Español)\n"
+            "•  extra caption files such as name.es.srt; the MCC file carries both languages\n"
+            "Burned-in captions stay English. Machine translation should be checked by a Spanish reader.")
+        l2.addWidget(self.chk_second)
         f = form()
         self.cmb_container = QComboBox()
         for name, key in CONTAINERS:
@@ -1164,6 +1176,7 @@ class MainWindow(QMainWindow):
         self.chk_708.setChecked(s.value("cea708", "true") == "true")
         self.chk_soft.setChecked(s.value("soft", "false") == "true")
         self.chk_burn.setChecked(s.value("burn", "false") == "true")
+        self.chk_second.setChecked(s.value("second_es", "false") == "true")
         self.cmb_container.setCurrentIndex(max(0, self.cmb_container.findData(s.value("container", "mp4"))))
         self.spn_quality.setValue(int(s.value("quality", 20)))
         self.ed_outdir.setText(s.value("outdir", ""))
@@ -1190,6 +1203,7 @@ class MainWindow(QMainWindow):
         s.setValue("cea708", b(self.chk_708.isChecked()))
         s.setValue("soft", b(self.chk_soft.isChecked()))
         s.setValue("burn", b(self.chk_burn.isChecked()))
+        s.setValue("second_es", b(self.chk_second.isChecked()))
         s.setValue("container", self.cmb_container.currentData())
         s.setValue("encoder", self.cmb_encoder.currentData() or "copy")
         s.setValue("quality", self.spn_quality.value())
@@ -1591,7 +1605,16 @@ class MainWindow(QMainWindow):
             video=self.video_options(any_media=True),
             position=self.cmb_pos.currentData(), mode=self.cmb_mode.currentData(),
             outdir=self.ed_outdir.text().strip(),
+            translate_from=self.spoken_language(), second_lang=self.second_language(),
             check=CheckOptions(max_cps=float(self.settings.value("check_cps", 20))))
+
+    def spoken_language(self) -> str:
+        """The language the captions are in (Whisper's own translation always gives English)."""
+        lang = "en" if self.chk_translate.isChecked() else (self.cmb_lang.currentData() or "en")
+        return lang if lang in translate.CODES else "en"
+
+    def second_language(self) -> str:
+        return "es" if self.chk_second.isChecked() and self.spoken_language() != "es" else ""
 
     def set_cues_from_raw(self, raw: List[Cue], live: bool = False, words: bool = False):
         self.raw_cues = raw
@@ -2205,6 +2228,23 @@ class MainWindow(QMainWindow):
 
         keys = [k for k, c in self.fmt_checks.items() if c.isChecked()]
         targets = [(k, os.path.join(outdir, name + formats.FORMATS[k].ext)) for k in keys]
+        second_lang = self.second_language()
+        if second_lang:
+            if not self.require_pro("A second language"):
+                return
+            problem = translate.available()
+            if problem:
+                QMessageBox.warning(self, APP_NAME, problem)
+                return
+            if not translate.best_installed():
+                m = translate.MODELS[0]
+                if QMessageBox.question(
+                        self, APP_NAME, "Spanish needs a translation model, which is not on this computer yet.\n\n"
+                        f"Download it now ({m.size / 1e9:.1f} GB)? It is only downloaded once, and the "
+                        "translation itself runs on this computer.") != QMessageBox.Yes:
+                    return
+            targets += [(k, os.path.join(outdir, f"{name}.{second_lang}{formats.FORMATS[k].ext}"))
+                        for k in keys if k != "mcc"]
         vopt = self.video_options()
         video_out = None
         if vopt:
@@ -2230,11 +2270,12 @@ class MainWindow(QMainWindow):
         state = self.state_key()
 
         def work(job, progress, live):
-            res = pipeline.export_all(job, ffmpeg, media, cues, spec, outdir, name, progress)
-            return res.written, res.verified
+            second = pipeline.translate_second(job, cues, spec, progress, download=True)
+            res = pipeline.export_all(job, ffmpeg, media, cues, spec, outdir, name, progress, second)
+            return res.written, res.verified, len(second or [])
 
         def done(result):
-            written, verified = result
+            written, verified, spanish = result
             self.saved_state = state
             self.set_status(f"Export finished: {len(written)} file(s) in {outdir}")
             lines = "\n".join("•  " + os.path.basename(p) for p in written)
@@ -2243,6 +2284,9 @@ class MainWindow(QMainWindow):
                 extra = (f"\n\nVerified: {verified} closed captions were read back from the video stream."
                          if verified else
                          "\n\nNote: the embedded captions could not be read back for verification.")
+            if spanish:
+                extra += (f"\n\nSpanish: {spanish} captions added as the second language. It is a machine "
+                          "translation; have a Spanish reader check the .es file.")
             box = QMessageBox(self)
             box.setWindowTitle(APP_NAME)
             box.setIcon(QMessageBox.Information)
@@ -2301,12 +2345,13 @@ def main():
     close_unpack_screen()
     screen.step("Loading fonts and theme")
     apply_theme(app)
-    screen.step("Checking your registration")
-    if not LIC.status().licensed:           # the registration window comes up: step aside for it
-        screen.hide()
-    if enforce(LIC, APP_NAME) is None:      # trial over and not registered
-        sys.exit(0)
-    screen.show()
+    screen.step("Checking your registration" if licensing.ENABLED else "Unlocking every feature for testing")
+    if licensing.ENABLED:
+        if not LIC.status().licensed:       # the registration window comes up: step aside for it
+            screen.hide()
+        if enforce(LIC, APP_NAME) is None:  # trial over and not registered
+            sys.exit(0)
+        screen.show()
     win = MainWindow(screen.step)
     screen.finish(win)
     QTimer.singleShot(4000, win.check_for_update)
