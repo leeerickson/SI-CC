@@ -21,6 +21,7 @@ class ExportContext:
     title: str = ""
     mode: str = "popon"             # popon | rollup2 | rollup3 (SCC and MCC only)
     second: Optional[List[Cue]] = None   # second language: CC3 and 708 service 2 (MCC only)
+    second_lang: str = "es"
 
 
 def _ts(t: float, sep: str = ",", hours: bool = True) -> str:
@@ -126,7 +127,9 @@ def _ass_ts(t: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def to_ass(cues: List[Cue], ctx: ExportContext, style: AssStyle | None = None) -> str:
+def to_ass(cues: List[Cue], ctx: ExportContext, style: AssStyle | None = None,
+           second: Optional[List[Cue]] = None) -> str:
+    """``second`` adds a second language, shown together with the first and a little smaller."""
     st = style or AssStyle(position=ctx.position)
     align = 8 if st.position == "top" else 2
     border = 3 if st.box else 1
@@ -148,6 +151,9 @@ def to_ass(cues: List[Cue], ctx: ExportContext, style: AssStyle | None = None) -
         f"Style: Default,{st.font},{st.size},{_ass_colour(st.primary)},&H000000FF,{outline_col},{back},"
         f"{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{st.outline},{st.shadow},{align},"
         f"80,80,{st.margin_v},1",
+        f"Style: Second,{st.font},{int(st.size * 0.86)},{_ass_colour('#FFE680')},&H000000FF,{outline_col},{back},"
+        f"{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{st.outline},{st.shadow},{align},"
+        f"80,80,{st.margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -157,6 +163,11 @@ def to_ass(cues: List[Cue], ctx: ExportContext, style: AssStyle | None = None) -
         if c.position and c.position != st.position:
             text = ("{\\an8}" if c.position == "top" else "{\\an2}") + text
         out.append(f"Dialogue: 0,{_ass_ts(c.start)},{_ass_ts(c.end)},Default,,0,0,0,,{text}")
+    for c in second or []:               # listed after the first language, so it is stacked beside it
+        text = "\\N".join(l.replace("{", "(").replace("}", ")") for l in c.lines)
+        if c.position and c.position != st.position:
+            text = ("{\\an8}" if c.position == "top" else "{\\an2}") + text
+        out.append(f"Dialogue: 0,{_ass_ts(c.start)},{_ass_ts(c.end)},Second,,0,0,0,,{text}")
     return "\n".join(out) + "\n"
 
 
@@ -265,7 +276,7 @@ def to_mcc(cues: List[Cue], ctx: ExportContext) -> str:
     rate = min(_MCC_RATES, key=lambda r: abs(r[0] - ctx.fps))
     fps, code, label, base, drop = rate
     builder = cea708.CcDataBuilder(cues, fps, ctx.position, ctx.align, with_708=True, mode=ctx.mode,
-                                   second=ctx.second)
+                                   second=ctx.second, second_lang=ctx.second_lang)
     last = max((c.end for c in list(cues) + list(ctx.second or [])), default=0.0)
     frames = max(ctx.frames, int(last * fps) + int(fps) + 1)
     now = datetime.datetime.now()

@@ -341,11 +341,21 @@ class VideoOptions:
     style: formats.AssStyle = field(default_factory=formats.AssStyle)
     second: Optional[List[Cue]] = None      # second language: CC3, 708 service 2, second subtitle track
     second_lang: str = "es"
+    first_lang: str = "en"
+    burn_lang: str = "first"                # first | second | both: which language is burned in
 
 
-LANG3 = {"en": "eng", "es": "spa", "fr": "fra", "de": "deu", "pt": "por", "it": "ita"}   # ISO 639-2 for track tags
+# ISO 639-2 codes for subtitle track tags
+LANG3 = {"ar": "ara", "bn": "ben", "bg": "bul", "ca": "cat", "zh": "zho", "hr": "hrv", "cs": "ces", "da": "dan",
+         "nl": "nld", "en": "eng", "et": "est", "fi": "fin", "fr": "fra", "de": "deu", "el": "ell", "he": "heb",
+         "hi": "hin", "hu": "hun", "id": "ind", "it": "ita", "ja": "jpn", "ko": "kor", "lv": "lav", "lt": "lit",
+         "ms": "msa", "no": "nor", "fa": "fas", "pl": "pol", "pt": "por", "ro": "ron", "ru": "rus", "sr": "srp",
+         "sk": "slk", "sl": "slv", "es": "spa", "sw": "swa", "sv": "swe", "tl": "tgl", "th": "tha", "tr": "tur",
+         "uk": "ukr", "ur": "urd", "vi": "vie"}
 LANG_TITLE = {"en": "English", "es": "Español", "fr": "Français", "de": "Deutsch", "pt": "Português",
-              "it": "Italiano"}
+              "it": "Italiano", "nl": "Nederlands", "zh": "中文", "ja": "日本語", "ko": "한국어", "ru": "Русский",
+              "ar": "العربية", "hi": "हिन्दी", "pl": "Polski", "tr": "Türkçe", "uk": "Українська", "vi": "Tiếng Việt",
+              "sv": "Svenska", "da": "Dansk", "no": "Norsk", "fi": "Suomi", "el": "Ελληνικά", "he": "עברית"}
 
 
 def _subtitle_inputs(work: str, cues: List[Cue], opt: "VideoOptions", first_input: int):
@@ -353,7 +363,7 @@ def _subtitle_inputs(work: str, cues: List[Cue], opt: "VideoOptions", first_inpu
     sub_codec = _SUB_CODEC.get(opt.container)
     if not (opt.soft_track and sub_codec):
         return [], [], []
-    tracks = [("track.srt", cues, "en")]
+    tracks = [("track.srt", cues, opt.first_lang)]
     if opt.second:
         tracks.append(("track2.srt", opt.second, opt.second_lang))
     inputs, maps, meta = [], [], ["-c:s", sub_codec]
@@ -437,7 +447,7 @@ def _inject_and_mux(job: Job, ffmpeg: str, video: str, source: MediaInfo, cues: 
     frame_dur = Fraction(int(median(deltas)) if deltas else 1) * tb or Fraction(1001, 30000)
     fps = 1 / frame_dur
     builder = cea708.CcDataBuilder(cues, fps, opt.position, opt.align, opt.with_708, opt.mode,
-                                   second=opt.second)
+                                   second=opt.second, second_lang=opt.second_lang)
     cc: List[bytes] = [b""] * len(pts)
     for rank, idx in enumerate(order):
         start = max(Fraction(0), pts[idx] * tb)
@@ -520,8 +530,11 @@ def make_video(job: Job, ffmpeg: str, source: MediaInfo, cues: List[Cue], opt: V
         if opt.burn_in:
             with open(os.path.join(work, "burn.ass"), "w", encoding="utf-8") as fh:
                 from dataclasses import replace as _replace
-                fh.write(formats.to_ass(cues, formats.ExportContext(position=opt.position),
-                                        _replace(opt.style, position=opt.position)))
+                burn_second = opt.burn_lang in ("second", "both") and bool(opt.second)
+                fh.write(formats.to_ass(opt.second if burn_second and opt.burn_lang == "second" else cues,
+                                        formats.ExportContext(position=opt.position),
+                                        _replace(opt.style, position=opt.position),
+                                        opt.second if burn_second and opt.burn_lang == "both" else None))
             vf = ["-vf", "subtitles=burn.ass"]
 
         if opt.sei:

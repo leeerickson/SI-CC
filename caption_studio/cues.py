@@ -12,10 +12,15 @@ class Cue:
     end: float            # seconds
     text: str             # one or more lines separated by "\n"
     position: str = ""    # "" = the project default, or "top" / "bottom"
+    text2: str = ""       # the same caption in the second language ("" = not translated yet)
 
     @property
     def lines(self) -> List[str]:
         return [ln for ln in self.text.split("\n") if ln.strip()]
+
+    @property
+    def lines2(self) -> List[str]:
+        return [ln for ln in self.text2.split("\n") if ln.strip()]
 
     @property
     def duration(self) -> float:
@@ -237,8 +242,14 @@ def shift(cues: Iterable[Cue], offset: float) -> List[Cue]:
         s, e = c.start + offset, c.end + offset
         if e <= 0:
             continue
-        out.append(Cue(max(0.0, s), e, c.text, c.position))
+        out.append(Cue(max(0.0, s), e, c.text, c.position, c.text2))
     return out
+
+
+def second_cues(cues: Iterable[Cue]) -> List[Cue]:
+    """The second-language captions as a caption list of their own."""
+    return [Cue(c.start, c.end, c.text2.strip("\n"), c.position) for c in cues
+            if c.text.strip() and c.text2.strip()]
 
 
 # ---------------------------------------------------------------- word timing
@@ -454,14 +465,21 @@ def fix_issues(cues: List[Cue], opt: CheckOptions) -> List[Cue]:
             continue
         lines = c.lines
         if max(len(l) for l in lines) <= opt.max_chars and len(lines) <= opt.max_lines:
-            out.append(Cue(c.start, c.end, c.text, c.position))
+            out.append(Cue(c.start, c.end, c.text, c.position, c.text2))
             continue
         chunks = _chunk_words(c.text.split(), ropt)
         total = sum(sum(len(l) for l in ch) + len(ch) for ch in chunks) or 1
         t = c.start
-        for ch in chunks:
-            d = c.duration * (sum(len(l) for l in ch) + len(ch)) / total
-            out.append(Cue(t, t + d, "\n".join(_balance(ch, opt.max_chars)), c.position))
+        # the second language is shared out over the pieces by words, in the same proportions
+        words2, used2, acc = c.text2.split(), 0, 0
+        for k, ch in enumerate(chunks):
+            size = sum(len(l) for l in ch) + len(ch)
+            d = c.duration * size / total
+            acc += size
+            upto = len(words2) if k == len(chunks) - 1 else max(used2, round(len(words2) * acc / total))
+            text2 = "\n".join(_balance(wrap_words(words2[used2:upto], opt.max_chars), opt.max_chars))
+            used2 = upto
+            out.append(Cue(t, t + d, "\n".join(_balance(ch, opt.max_chars)), c.position, text2))
             t += d
 
     def need(c: Cue) -> float:
@@ -496,6 +514,8 @@ def fix_issues(cues: List[Cue], opt: CheckOptions) -> List[Cue]:
             lines = wrap_words((a.text + " " + b.text).split(), opt.max_chars)
             if b.start - a.end <= 1.0 and len(lines) <= opt.max_lines:
                 a.end, a.text = b.end, "\n".join(_balance(lines, opt.max_chars))
+                both = (a.text2 + " " + b.text2).split()
+                a.text2 = "\n".join(_balance(wrap_words(both, opt.max_chars), opt.max_chars)) if both else ""
                 out.remove(b)
                 i = max(0, min(i, j) - 1)
                 break

@@ -12,7 +12,7 @@ from typing import List, Optional
 
 from . import engine, formats
 from .cues import (CheckOptions, Cue, Issue, ReflowOptions, Rule, apply_rules, check, fix_timing,
-                   load_caption_file, reflow)
+                   load_caption_file, reflow, second_cues)
 
 
 def nominal_fps(fps: float) -> Fraction:
@@ -44,6 +44,7 @@ class Spec:
     translate_to: List[str] = field(default_factory=list)   # also write caption files in these languages
     translate_from: str = "en"
     second_lang: str = ""          # 'es': a translated second language in the captions and the video
+    keep_terms: List[str] = field(default_factory=list)     # names and terms that are not translated
 
 
 @dataclass
@@ -71,11 +72,14 @@ def make_cues(job: engine.Job, ffmpeg: str, media: engine.MediaInfo, spec: Spec,
     return raw, reflow(apply_rules(raw, spec.rules, words), spec.reflow, words)
 
 
-def translate_second(job: engine.Job, cues: List[Cue], spec: Spec, progress: engine.Progress,
-                     download: bool = False) -> Optional[List[Cue]]:
-    """The captions in the second language, or None when none was asked for."""
-    if not spec.second_lang:
-        return None
+def fill_second(job: engine.Job, cues: List[Cue], spec: Spec, progress: engine.Progress,
+                download: bool = False, everything: bool = False, gpu: bool = False) -> int:
+    """Give every caption its second-language text (``text2``); returns how many were translated.
+
+    Captions that already have one keep it unless ``everything`` is set."""
+    todo = [c for c in cues if c.text.strip() and (everything or not c.text2.strip())]
+    if not spec.second_lang or not todo:
+        return 0
     from . import translate
     problem = translate.available()
     if problem:
@@ -87,26 +91,38 @@ def translate_second(job: engine.Job, cues: List[Cue], spec: Spec, progress: eng
                                      "Translate captions, and download one first.")
         model = translate.MODELS[0]
         translate.download_model(job, model, progress)
+    if gpu and translate.gpu_possible() and not translate.gpu_ready():
+        translate.download_gpu(job, progress)
     progress("Loading the translation model", None)
     # 608 rows hold 32 characters, so the second language is never wrapped wider than that
-    return translate.translate_cues(job, model, [c for c in cues if c.text.strip()], spec.translate_from,
-                                    spec.second_lang, min(32, spec.reflow.max_chars), progress,
-                                    spec.reflow.max_lines)
+    texts = translate.translate_second(job, model, cues, spec.translate_from, spec.second_lang,
+                                       min(32, spec.reflow.max_chars), progress, spec.keep_terms,
+                                       only_missing=not everything)
+    for c, text in zip(cues, texts):
+        c.text2 = text
+    return len(todo)
+
+
+def cea608_second(second: List[Cue], lang: str) -> List[Cue]:
+    """The second language for a 608 file: nothing when 608 has no characters for its script."""
+    from . import cea608
+    return second if cea608.can_carry(lang) else []
 
 
 def export_all(job: engine.Job, ffmpeg: str, media: Optional[engine.MediaInfo], cues: List[Cue],
-               spec: Spec, outdir: str, name: str, progress: engine.Progress,
-               second: Optional[List[Cue]] = None) -> Result:
+               spec: Spec, outdir: str, name: str, progress: engine.Progress) -> Result:
     """Write the chosen caption files and the captioned video.
 
-    ``second`` is the same programme in a second language: it gets its own caption files
+    With a second language set, the captions' second-language text gets its own caption files
     (name.es.srt), and rides in the MCC file and the video as CC3 / 708 service 2 / a second track.
     """
     res = Result(cues=cues)
+    second = second_cues(cues) if spec.second_lang else None
     cues = [Cue(c.start, c.end, c.text, c.position) for c in cues if c.text.strip()]
     fps = nominal_fps(media.fps if media else 0)
     ctx = formats.ExportContext(fps=fps, frames=int(media.duration * fps) if media else 0,
-                                position=spec.position, title=name, mode=spec.mode, second=second or None)
+                                position=spec.position, title=name, mode=spec.mode, second=second or None,
+                                second_lang=spec.second_lang or "es")
     os.makedirs(outdir, exist_ok=True)
     for key in spec.formats:
         job.check()
@@ -120,12 +136,21 @@ def export_all(job: engine.Job, ffmpeg: str, media: Optional[engine.MediaInfo], 
         for key in spec.formats:
             if key == "mcc":                         # the MCC file above already carries both languages
                 continue
+            if key == "scc" and not cea608_second(second, lang):     # a script CEA-608 cannot show
+                continue
             path = os.path.join(outdir, f"{name}.{lang}{formats.FORMATS[key].ext}")
             formats.export(second, key, path, ctx2)
             res.written.append(os.path.normpath(path))
+            if key == "scc":                         # and one file with both: CC1 + CC2
+                from . import cea608
+                path = os.path.join(outdir, f"{name}.{spec.translate_from}-{lang}.scc")
+                with open(path, "w", encoding="ascii", errors="replace", newline="") as fh:
+                    fh.write(cea608.to_scc(cues, ctx.position, ctx.align, mode=ctx.mode,
+                                           second=cea608_second(second, lang)))
+                res.written.append(os.path.normpath(path))
     vopt = spec.video
     if vopt and second:
-        vopt = replace(vopt, second=second, second_lang=spec.second_lang or "es")
+        vopt = replace(vopt, second=second, second_lang=spec.second_lang or "es", first_lang=spec.translate_from)
     if vopt and media and media.has_video:
         out = os.path.join(outdir, f"{name}_captioned.{vopt.container}")
         if os.path.normcase(out) == os.path.normcase(media.path):
@@ -152,8 +177,8 @@ def process_file(job: engine.Job, ffmpeg: str, path: str, spec: Spec,
         raise engine.EngineError("No speech was found in this file.")
     outdir = spec.outdir or os.path.dirname(os.path.abspath(path))
     name = os.path.splitext(os.path.basename(path))[0]
-    second = translate_second(job, cues, spec, progress)
-    res = export_all(job, ffmpeg, media, cues, spec, outdir, name, progress, second)
+    fill_second(job, cues, spec, progress)
+    res = export_all(job, ffmpeg, media, cues, spec, outdir, name, progress)
     res.raw = raw
     if spec.translate_to:
         from . import translate
@@ -166,7 +191,8 @@ def process_file(job: engine.Job, ffmpeg: str, path: str, spec: Spec,
             if lang == spec.second_lang:             # already written as the second language
                 continue
             done = translate.translate_cues(job, model, cues, spec.translate_from, lang,
-                                            spec.reflow.max_chars, progress, spec.reflow.max_lines)
+                                            spec.reflow.max_chars, progress, spec.reflow.max_lines,
+                                            spec.keep_terms)
             ctx = formats.ExportContext(fps=fps, frames=int(media.duration * fps), position=spec.position,
                                         title=f"{name} ({lang})", mode=spec.mode)
             for key in spec.formats or ["srt"]:

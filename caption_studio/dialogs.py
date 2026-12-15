@@ -481,7 +481,7 @@ class WordListDialog(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.setWindowTitle("Word list")
-        self.resize(560, 480)
+        self.resize(560, 620)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 14)
         lay.addWidget(_muted(
@@ -493,7 +493,14 @@ class WordListDialog(QDialog):
         self.edit.setStyleSheet("font-family: Consolas; font-size: 13px;")
         self.edit.setPlaceholderText("Kari Erickso => Kari Erickson\nstreaming idiot => StreamingIdiot\n"
                                      "nasa => NASA")
-        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.edit, 2)
+        lay.addWidget(_muted(
+            "Names and terms that must not be translated, one per line (dancers, the studio, song titles). "
+            "Corrections above that start with a capital letter are kept untranslated as well."))
+        self.keep = QPlainTextEdit(win.settings.value("keep_terms", "") or "")
+        self.keep.setStyleSheet("font-family: Consolas; font-size: 13px;")
+        self.keep.setPlaceholderText("Summer Breeze\nMiss Joy\nDancers Inc")
+        lay.addWidget(self.keep, 1)
         foot = QHBoxLayout()
         self.apply_now = QCheckBox("Also apply to the captions that are open now")
         self.apply_now.setChecked(bool(win.cues))
@@ -507,6 +514,9 @@ class WordListDialog(QDialog):
 
     def text(self) -> str:
         return self.edit.toPlainText().strip()
+
+    def keep_text(self) -> str:
+        return self.keep.toPlainText().strip()
 
 
 class ReplaceDialog(QDialog):
@@ -627,12 +637,15 @@ class TranslateDialog(QDialog):
             return
         cues = [cuemod.Cue(c.start, c.end, c.text, c.position) for c in win.cues]
         chars, lines = win.spn_chars.value(), win.spn_lines.value()
+        keep, gpu = win.keep_terms(), win.offer_gpu()
 
         def work(job, progress, live):
             if not translate.installed(m):
                 translate.download_model(job, m, progress)
+            if gpu:
+                translate.download_gpu(job, progress)
             progress("Loading the translation model", None)
-            return translate.translate_cues(job, m, cues, src, dst, chars, progress, lines)
+            return translate.translate_cues(job, m, cues, src, dst, chars, progress, lines, keep)
 
         self.task = Task(work, self)
         self.task.progress.connect(self.on_progress)

@@ -26,7 +26,8 @@ class Project:
 
 
 def _pack(cues: List[Cue]) -> list:
-    return [[round(c.start, 3), round(c.end, 3), c.text] + ([c.position] if c.position else [])
+    return [[round(c.start, 3), round(c.end, 3), c.text]
+            + ([c.position, c.text2] if c.text2 else [c.position] if c.position else [])
             for c in cues]
 
 
@@ -34,7 +35,8 @@ def _unpack(rows) -> List[Cue]:
     out = []
     for r in rows or []:
         try:
-            out.append(Cue(float(r[0]), float(r[1]), str(r[2]), str(r[3]) if len(r) > 3 else ""))
+            out.append(Cue(float(r[0]), float(r[1]), str(r[2]), str(r[3]) if len(r) > 3 else "",
+                           str(r[4]) if len(r) > 4 else ""))
         except (IndexError, TypeError, ValueError):
             continue
     return out
@@ -72,7 +74,7 @@ def options_from_spec(spec) -> Dict[str, object]:
     r = spec.reflow
     return {"max_chars": r.max_chars, "max_lines": r.max_lines, "min_dur": r.min_duration,
             "max_dur": r.max_duration, "upper": r.uppercase, "strip_music": r.strip_music,
-            "position": spec.position, "mode": spec.mode}
+            "position": spec.position, "mode": spec.mode, "second_lang": spec.second_lang}
 
 
 # ---------------------------------------------------------------- autosave

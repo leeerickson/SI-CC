@@ -44,6 +44,26 @@ def _encode_text(text: str) -> bytes:
     return bytes(out)
 
 
+_PLAIN = {"’": "'", "‘": "'", "“": '"', "”": '"', "„": '"', "…": "...", "–": "-", "—": "-", "―": "-",
+          "\t": " ", "♫": "♪", "\u3000": " "}
+
+
+def _encode_wide(text: str) -> bytes:
+    """Text in any script: Latin-1 directly, everything else as 16-bit characters (P16)."""
+    out = bytearray()
+    for ch in "".join(_PLAIN.get(c, c) for c in text):
+        o = ord(ch)
+        if ch == "♪":
+            out.append(0x7F)
+        elif 0x20 <= o <= 0x7E or 0xA0 <= o <= 0xFF:
+            out.append(o)
+        elif 0x100 <= o <= 0xFFFF:
+            out += bytes([0x18, o >> 8, o & 0xFF])
+        else:
+            out.append(0x3F)
+    return bytes(out)
+
+
 def _service_blocks(data: bytes, service: int = 1) -> bytes:
     out = bytearray()
     for i in range(0, len(data), 31):
@@ -72,17 +92,29 @@ def _define_window(win: int, rows: int, cols: int, position: str, visible: bool 
 class DtvccEncoder:
     """Turns cues into timed DTVCC service-1 command blocks (pop-on style)."""
 
-    def __init__(self, position: str = "bottom", align: str = "center", mode: str = "popon"):
+    def __init__(self, position: str = "bottom", align: str = "center", mode: str = "popon",
+                 wide: bool = False):
         self.position = position
         self.align = align
         self.mode = mode
+        self.wide = wide                 # a language CEA-608 cannot show: keep every character
+        self.text = _encode_wide if wide else _encode_text
 
     def _rollup_events(self, cues: List[Cue], rows: int) -> List[Tuple[float, bytes]]:
         """One visible window; a carriage return scrolls it for every new row."""
         ev: List[Tuple[float, bytes]] = []
         fresh = True
         ordered = sorted(cues, key=lambda c: c.start)
-        for t, text, clear in cea608.rollup_lines(ordered):
+        lines = cea608.rollup_lines(ordered)
+        if self.wide:                                   # the same timing, with the untouched rows
+            lines, k = [], 0
+            for i, cue in enumerate(ordered):
+                rows_ = cea608.layout_cue(cue, raw=True)
+                nxt = ordered[i + 1].start if i + 1 < len(ordered) else None
+                for k, text in enumerate(rows_):
+                    lines.append((cue.start + k * cue.duration / len(rows_), text,
+                                  k == len(rows_) - 1 and (nxt is None or nxt - cue.end > 2.0)))
+        for t, text, clear in lines:
             data = bytearray()
             if fresh:                                   # (re)create the window empty
                 data += bytes([0x8C, 0x01]) + _define_window(0, rows, 32, self.position, visible=True)
@@ -90,7 +122,7 @@ class DtvccEncoder:
                 fresh = False
             else:
                 data.append(0x0D)                       # CR: roll up one row
-            data += _encode_text(text)
+            data += self.text(text)
             ev.append((t, bytes(data)))
             if clear:
                 end = max((c.end for c in ordered if c.start <= t + 1e-6), default=t)
@@ -105,7 +137,7 @@ class DtvccEncoder:
         ev: List[Tuple[float, bytes]] = []
         cues = sorted(cues, key=lambda c: c.start)
         for i, cue in enumerate(cues):
-            rows = cea608.layout_cue(cue)
+            rows = cea608.layout_cue(cue, raw=self.wide)
             if not rows:
                 continue
             win, other = i % 2, 1 - (i % 2)
@@ -114,7 +146,7 @@ class DtvccEncoder:
             for r, text in enumerate(rows):
                 col = (width - len(text)) // 2 if self.align == "center" else 0
                 load += bytes([0x92, r & 0x0F, col & 0x3F])      # SetPenLocation
-                load += _encode_text(text)
+                load += self.text(text)
             ev.append((max(0.0, cue.start - 0.5), bytes(load)))
             # DeleteWindows(other) + DisplayWindows(this) at the cue start
             ev.append((cue.start, bytes([0x8C, 1 << other, 0x89, 1 << win])))
@@ -154,13 +186,15 @@ class CcDataBuilder:
 
     def __init__(self, cues: List[Cue], fps: Fraction, position: str = "bottom",
                  align: str = "center", with_708: bool = True, mode: str = "popon",
-                 second: Optional[List[Cue]] = None):
-        """``second`` is a second language: it goes out as CC3 (608 field 2) and 708 service 2."""
+                 second: Optional[List[Cue]] = None, second_lang: str = "es"):
+        """``second`` is a second language: it goes out as CC3 (608 field 2) and 708 service 2.
+
+        A language in a script CEA-608 has no characters for gets no CC3, only 708 service 2."""
         self.fps = Fraction(fps)
         self.cc_count, self.n608 = rate_params(self.fps)
         self.slots: Dict[int, cea608.Pair] = cea608.schedule(cues, position, align, mode)
         self.slots2: Dict[int, cea608.Pair] = {}
-        if second:
+        if second and cea608.can_carry(second_lang):
             self.slots2 = cea608.to_field2(cea608.schedule(second, position, align, mode))
         self.waiting2: List[int] = []     # field-2 slots still to send
         # DTVCC queue: (earliest time in seconds, channel packet)
@@ -169,7 +203,8 @@ class CcDataBuilder:
             enc = DtvccEncoder(position, align, mode)
             events = [(t, data, 1) for t, data in enc.events(cues)]
             if second:
-                events += [(t, data, 2) for t, data in enc.events(second)]
+                enc2 = DtvccEncoder(position, align, mode, wide=second_lang not in cea608.FULL)
+                events += [(t, data, 2) for t, data in enc2.events(second)]
                 events.sort(key=lambda e: e[0])          # stable: each service keeps its own order
             seq = 0
             for t, data, service in events:

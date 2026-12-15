@@ -29,7 +29,7 @@ and restarts. Settings also updates FFmpeg and downloads Whisper models.
 
 ## Trial and registration
 
-> **Test builds (1.6.0):** registration is switched off while the app is being tested. There is no
+> **Test builds (1.6.0 and later):** registration is switched off while the app is being tested. There is no
 > trial clock and every feature is unlocked. The rest of this section describes how it works when
 > registration is switched back on (`ENABLED` in `caption_studio/licensing.py`).
 
@@ -67,10 +67,18 @@ as Pro.
   - embedded **CEA-608 / CEA-708** captions (A/53 SEI in H.264 or HEVC), with or without re-encoding
   - a soft subtitle track
   - burned-in captions
-- **Spanish as a second language**: one tick translates the English captions into Spanish on your
-  computer at export and adds them beside the English: **CC3** in CEA-608, **service 2** in CEA-708,
-  a second subtitle track tagged Spanish, and `name.es.srt`-style caption files (the MCC file carries
-  both languages). Burned-in captions stay English.
+- **A second language**: pick one (Spanish, French, or any of 40+) and every caption gets a
+  translation beside it in the table, made on your computer, which you can correct before exporting
+  and which is saved in the project. On export it goes out beside the first language:
+  - **CC3** in CEA-608 and **service 2** in CEA-708, embedded in the video and in the MCC file
+  - a second subtitle track tagged with the language
+  - `name.es.srt`-style caption files, and `name.en-es.scc` with both languages as CC1 and CC2
+  - burned in: the first language, the second, or both
+  Languages in a script CEA-608 cannot show (Japanese, Russian, Arabic, ...) get everything except CC3.
+- **Names stay as they are**: the Word list has a box for names and terms that must not be
+  translated (dancers, the studio, song titles). Sound tags such as `[applause]` are translated.
+- **Graphics card**: on a PC with an NVIDIA card the app offers to download NVIDIA's cuBLAS library
+  (about 530 MB, once), which makes translation roughly ten times faster.
 - **Batch queue**: drop in a folder and let it transcribe and export every file unattended.
   It can keep watching the folder and caption new files as they arrive.
 - **Projects**: save a job (`.sicap`) and reopen it later; unsaved work is recovered after a crash.
@@ -84,7 +92,8 @@ Any of the output options runs the job without opening the window:
 "SI Caption Studio.exe" D:\Recital --formats srt,vtt --outdir D:\Captions --skip-existing
 "SI Caption Studio.exe" D:\Incoming --srt --embed --watch
 "SI Caption Studio.exe" show.mp4 --srt --vtt --translate-to es,fr
-"SI Caption Studio.exe" show.mp4 --srt --embed --soft --spanish
+"SI Caption Studio.exe" show.mp4 --srt --scc --embed --soft --second-language es
+"SI Caption Studio.exe" show.mp4 --burn --second-language fr --burn-language both
 "SI Caption Studio.exe" video.mp4 --captions fixed.srt --embed --rollup 3
 "SI Caption Studio.exe" --help
 ```

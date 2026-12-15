@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import (__version__, appupdate, cea708, cli, dialogs, downloader, engine, formats, pipeline,
+from . import (__version__, appupdate, cea608, cea708, cli, dialogs, downloader, engine, formats, pipeline,
                project, splash, theme, timeline, translate)
 from .cues import (CheckOptions, Cue, ReflowOptions, apply_rules, fix_timing, load_caption_file,
                    parse_rules, reflow, replace_text, set_speaker, shift)
@@ -734,7 +734,7 @@ class MainWindow(QMainWindow):
 
     def state_key(self):
         return (self.media.path if self.media else "",
-                tuple((round(c.start, 3), round(c.end, 3), c.text, c.position) for c in self.cues))
+                tuple((round(c.start, 3), round(c.end, 3), c.text, c.position, c.text2) for c in self.cues))
 
     def unsaved_work(self) -> bool:
         return bool(self.cues) and self.state_key() != self.saved_state
@@ -962,8 +962,9 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.lbl_stats)
         bo.addWidget(tools)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["#", "START", "END", "LENGTH", "CPS", "CAPTION"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["#", "START", "END", "LENGTH", "CPS", "CAPTION", "SECOND LANGUAGE"])
+        self.table.setColumnHidden(6, True)
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -976,6 +977,7 @@ class MainWindow(QMainWindow):
             hh.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, w)
         hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        hh.setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self.on_select)
         self.table.cellDoubleClicked.connect(lambda r, c: self.seek_to_row(r, play=True))
         bo.addWidget(self.table, 1)
@@ -1005,6 +1007,11 @@ class MainWindow(QMainWindow):
         self.ed_text.setStyleSheet("font-family: Consolas; font-size: 14px;")
         self.ed_text.setPlaceholderText("Select a caption to edit it")
         self.ed_text.textChanged.connect(self.editor_text_changed)
+        self.ed_text2 = QPlainTextEdit()
+        self.ed_text2.setFixedHeight(112)
+        self.ed_text2.setStyleSheet(f"font-family: Consolas; font-size: 14px; color: {theme.CYAN};")
+        self.ed_text2.textChanged.connect(self.editor_text2_changed)
+        self.ed_text2.hide()
         self.lbl_count = QLabel("")
         self.lbl_count.setObjectName("Stat")
         el.addWidget(muted("Start"), 0, 0)
@@ -1021,7 +1028,9 @@ class MainWindow(QMainWindow):
         el.addWidget(self.lbl_count, 3, 0, 1, 3)
         el.addWidget(self.cmb_cue_pos, 2, 0, 1, 3)
         el.addWidget(self.ed_text, 0, 3, 4, 1)
+        el.addWidget(self.ed_text2, 0, 4, 4, 1)
         el.setColumnStretch(3, 1)
+        el.setColumnStretch(4, 1)
         self.editor = ed
         bo.addWidget(ed)
         split.addWidget(bottom)
@@ -1064,16 +1073,34 @@ class MainWindow(QMainWindow):
         l2.addLayout(row708)
         l2.addWidget(self.chk_soft)
         l2.addWidget(self.chk_burn)
-        self.chk_second = QCheckBox("Add Spanish as a second language")
-        self.chk_second.setToolTip(
-            "Translates the captions into Spanish on this computer when you export, and adds them as:\n"
-            "•  CC3 beside the English CC1 in the embedded CEA-608 captions\n"
-            "•  service 2 beside service 1 in CEA-708\n"
-            "•  a second selectable subtitle track (Español)\n"
-            "•  extra caption files such as name.es.srt; the MCC file carries both languages\n"
-            "Burned-in captions stay English. Machine translation should be checked by a Spanish reader.")
-        l2.addWidget(self.chk_second)
         f = form()
+        self.cmb_second = QComboBox()
+        self.cmb_second.addItem("None", "")
+        for lname, code in translate.LANGUAGES:
+            self.cmb_second.addItem(lname + ("" if cea608.can_carry(code) else "  (no CC3)"), code)
+        self.cmb_second.setToolTip(
+            "A second language beside the first, translated on this computer:\n"
+            "•  CC3 beside CC1 in the embedded CEA-608 captions\n"
+            "•  service 2 beside service 1 in CEA-708\n"
+            "•  a second selectable subtitle track\n"
+            "•  extra caption files such as name.es.srt; the MCC file carries both languages,\n"
+            "    and name.en-es.scc carries both as CC1 and CC2\n"
+            "Languages marked (no CC3) use a script CEA-608 cannot show; they get everything except CC3.\n"
+            "Each caption's translation appears in the table, where you can correct it.")
+        self.btn_second = QPushButton("Translate now")
+        self.btn_second.setObjectName("Tool")
+        self.btn_second.setToolTip("Translate the captions into the second language now, so you can check "
+                                   "and correct them before exporting")
+        self.btn_second.clicked.connect(self.translate_second_now)
+        self.cmb_burn = QComboBox()
+        for bname, key in (("First language", "first"), ("Second language", "second"), ("Both languages", "both")):
+            self.cmb_burn.addItem(bname, key)
+        self.cmb_burn.setToolTip("Which language is burned into the picture")
+        f.addRow("2nd language", self.cmb_second)
+        f.addRow("", self.btn_second)
+        f.addRow("Burn in", self.cmb_burn)
+        self.second_shown = ""
+        self.cmb_second.currentIndexChanged.connect(self.second_changed)
         self.cmb_container = QComboBox()
         for name, key in CONTAINERS:
             self.cmb_container.addItem(name, key)
@@ -1176,7 +1203,8 @@ class MainWindow(QMainWindow):
         self.chk_708.setChecked(s.value("cea708", "true") == "true")
         self.chk_soft.setChecked(s.value("soft", "false") == "true")
         self.chk_burn.setChecked(s.value("burn", "false") == "true")
-        self.chk_second.setChecked(s.value("second_es", "false") == "true")
+        self.set_second(s.value("second_lang", "es" if s.value("second_es", "false") == "true" else ""))
+        self.cmb_burn.setCurrentIndex(max(0, self.cmb_burn.findData(s.value("burn_lang", "first"))))
         self.cmb_container.setCurrentIndex(max(0, self.cmb_container.findData(s.value("container", "mp4"))))
         self.spn_quality.setValue(int(s.value("quality", 20)))
         self.ed_outdir.setText(s.value("outdir", ""))
@@ -1203,7 +1231,8 @@ class MainWindow(QMainWindow):
         s.setValue("cea708", b(self.chk_708.isChecked()))
         s.setValue("soft", b(self.chk_soft.isChecked()))
         s.setValue("burn", b(self.chk_burn.isChecked()))
-        s.setValue("second_es", b(self.chk_second.isChecked()))
+        s.setValue("second_lang", self.cmb_second.currentData() or "")
+        s.setValue("burn_lang", self.cmb_burn.currentData())
         s.setValue("container", self.cmb_container.currentData())
         s.setValue("encoder", self.cmb_encoder.currentData() or "copy")
         s.setValue("quality", self.spn_quality.value())
@@ -1606,6 +1635,7 @@ class MainWindow(QMainWindow):
             position=self.cmb_pos.currentData(), mode=self.cmb_mode.currentData(),
             outdir=self.ed_outdir.text().strip(),
             translate_from=self.spoken_language(), second_lang=self.second_language(),
+            keep_terms=self.keep_terms(),
             check=CheckOptions(max_cps=float(self.settings.value("check_cps", 20))))
 
     def spoken_language(self) -> str:
@@ -1614,7 +1644,127 @@ class MainWindow(QMainWindow):
         return lang if lang in translate.CODES else "en"
 
     def second_language(self) -> str:
-        return "es" if self.chk_second.isChecked() and self.spoken_language() != "es" else ""
+        lang = self.cmb_second.currentData() or ""
+        return lang if lang != self.spoken_language() else ""
+
+    def second_name(self) -> str:
+        return translate.language_name(self.cmb_second.currentData() or "") or "second-language"
+
+    def keep_terms(self) -> List[str]:
+        return translate.keep_terms(self.settings.value("keep_terms", "") or "", self.rules())
+
+    def set_second(self, lang: str):
+        """Choose the second language without asking about translations that are already there."""
+        self.second_shown = None
+        self.cmb_second.setCurrentIndex(max(0, self.cmb_second.findData(lang or "")))
+        self.second_shown = self.cmb_second.currentData() or ""
+        self.show_second()
+
+    def show_second(self):
+        on = bool(self.cmb_second.currentData())
+        self.table.setColumnHidden(6, not on)
+        item = self.table.horizontalHeaderItem(6)
+        if item and on:
+            item.setText(self.second_name().upper())
+        self.ed_text2.setVisible(on)
+        self.ed_text2.setPlaceholderText(f"{self.second_name()} for this caption" if on else "")
+        self.table.resizeRowsToContents()
+
+    def second_changed(self, *_):
+        if self.second_shown is None:               # being set by the program
+            return
+        lang = self.cmb_second.currentData() or ""
+        if lang == self.second_shown:
+            return
+        have = sum(1 for c in self.cues if c.text2.strip())
+        if have:
+            old = translate.language_name(self.second_shown)
+            if QMessageBox.question(self, APP_NAME, f"{have} captions have {old} text. Changing the second "
+                                    f"language removes it.\n\nRemove the {old} text?") != QMessageBox.Yes:
+                self.set_second(self.second_shown)
+                return
+            for c in self.cues:
+                c.text2 = ""
+        self.second_shown = lang
+        self.show_second()
+        self.refresh_table()
+        self.update_state()
+
+    def prepare_translation(self, what: str) -> bool:
+        """Everything to settle with the user before a translation starts."""
+        if not self.require_pro(what):
+            return False
+        problem = translate.available()
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+            return False
+        if not translate.best_installed():
+            m = translate.MODELS[0]
+            if QMessageBox.question(
+                    self, APP_NAME, "Translating needs a translation model, which is not on this computer yet.\n\n"
+                    f"Download it now ({m.size / 1e9:.1f} GB)? It is only downloaded once, and the "
+                    "translation itself runs on this computer.") != QMessageBox.Yes:
+                return False
+        self.gpu_wanted = self.offer_gpu()
+        return True
+
+    def offer_gpu(self) -> bool:
+        """Ask once whether to fetch NVIDIA's library so translation runs on the graphics card."""
+        if translate.gpu_ready() or self.settings.value("gpu_translate_ask", "true") != "true":
+            return False
+        if not translate.gpu_possible():
+            return False
+        box = QMessageBox(QMessageBox.Question, APP_NAME,
+                          "This computer has an NVIDIA graphics card. Translation runs about ten times faster "
+                          "on it, but needs NVIDIA's cuBLAS library, which is not part of this program.\n\n"
+                          f"Download it from NVIDIA's package now ({translate.CUBLAS_SIZE / 1e6:.0f} MB, once)?",
+                          parent=self)
+        yes = box.addButton("Download", QMessageBox.AcceptRole)
+        box.addButton("Not now", QMessageBox.RejectRole)
+        never = box.addButton("Don't ask again", QMessageBox.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is never:
+            self.settings.setValue("gpu_translate_ask", "false")
+        return box.clickedButton() is yes
+
+    def translate_second_now(self):
+        lang = self.second_language()
+        if self.busy() or not self.cues or not lang:
+            return
+        have = sum(1 for c in self.cues if c.text2.strip())
+        everything = True
+        if have:
+            box = QMessageBox(QMessageBox.Question, APP_NAME,
+                              f"{have} of {len(self.cues)} captions already have {self.second_name()} text.",
+                              parent=self)
+            missing = box.addButton("Only the missing ones", QMessageBox.AcceptRole)
+            again = box.addButton("Translate all again", QMessageBox.DestructiveRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() not in (missing, again):
+                return
+            everything = box.clickedButton() is again
+        if not self.prepare_translation("A second language"):
+            return
+        self.record_history(force=True)
+        cues = [Cue(c.start, c.end, c.text, c.position, c.text2) for c in self.cues]
+        spec, gpu = self.current_spec(), self.gpu_wanted
+
+        def work(job, progress, live):
+            n = pipeline.fill_second(job, cues, spec, progress, download=True, everything=everything, gpu=gpu)
+            return [c.text2 for c in cues], n
+
+        def done(result):
+            texts, n = result
+            if len(texts) == len(self.cues):
+                for c, t in zip(self.cues, texts):
+                    c.text2 = t
+            self.refresh_table()
+            self.record_history(force=True)
+            self.set_status(f"Translated {n} captions to {self.second_name()} on the {translate.device_used}"
+                            "  ·  check them in the table  ·  Ctrl+Z to go back")
+
+        self.run_task(work, done)
 
     def set_cues_from_raw(self, raw: List[Cue], live: bool = False, words: bool = False):
         self.raw_cues = raw
@@ -1627,6 +1777,10 @@ class MainWindow(QMainWindow):
     def apply_formatting(self):
         if not self.raw_cues or self.busy():
             return
+        if any(c.text2.strip() for c in self.cues) and QMessageBox.question(
+                self, APP_NAME, "Formatting again builds the captions afresh from the transcript, so the "
+                f"{self.second_name()} text and any edits to it are removed.\n\nFormat again?") != QMessageBox.Yes:
+            return
         self.cues = reflow(apply_rules(self.raw_cues, self.rules(), self.raw_words),
                            self.reflow_options(), self.raw_words)
         self.refresh_table()
@@ -1638,7 +1792,9 @@ class MainWindow(QMainWindow):
     def _row_items(self, i: int, c: Cue):
         chars = sum(len(l) for l in c.lines)
         cps = chars / c.duration if c.duration > 0 else 0
-        vals = [str(i + 1), fmt_time(c.start), fmt_time(c.end), f"{c.duration:.2f}s", f"{cps:.0f}", c.text]
+        vals = [str(i + 1), fmt_time(c.start), fmt_time(c.end), f"{c.duration:.2f}s", f"{cps:.0f}", c.text,
+                c.text2]
+        wide2 = any(len(l) > 32 for l in c.lines2) or len(c.lines2) > 4
         too_long = any(len(l) > self.spn_chars.value() for l in c.lines) or \
             len(c.lines) > self.spn_lines.value()
         for col, v in enumerate(vals):
@@ -1654,6 +1810,8 @@ class MainWindow(QMainWindow):
                 item.setForeground(QColor(theme.BAD if cps > 20 else theme.MUTED))
             if col == 5:
                 item.setForeground(QColor(theme.WARN if too_long else theme.TEXT))
+            if col == 6:
+                item.setForeground(QColor(theme.WARN if wide2 else theme.CYAN))
 
     def refresh_table(self, scroll_end: bool = False):
         self.cues.sort(key=lambda c: c.start)
@@ -1695,7 +1853,7 @@ class MainWindow(QMainWindow):
         row = self.current_row()
         self.loading_editor = True
         ok = 0 <= row < len(self.cues)
-        for w in (self.ed_start, self.ed_end, self.ed_text, self.cmb_cue_pos):
+        for w in (self.ed_start, self.ed_end, self.ed_text, self.ed_text2, self.cmb_cue_pos):
             w.setEnabled(ok)
         self.timeline.set_selected(row if ok else -1)
         if ok:
@@ -1705,6 +1863,8 @@ class MainWindow(QMainWindow):
             self.ed_end.setText(fmt_time(c.end))
             if self.ed_text.toPlainText() != c.text:
                 self.ed_text.setPlainText(c.text)
+            if self.ed_text2.toPlainText() != c.text2:
+                self.ed_text2.setPlainText(c.text2)
             self.update_count()
             if self.table.hasFocus() and not (self.player and
                                               self.player.playbackState() == QMediaPlayer.PlayingState):
@@ -1713,6 +1873,7 @@ class MainWindow(QMainWindow):
             self.ed_start.clear()
             self.ed_end.clear()
             self.ed_text.clear()
+            self.ed_text2.clear()
             self.lbl_count.setText("")
         self.loading_editor = False
 
@@ -1739,6 +1900,16 @@ class MainWindow(QMainWindow):
         self.update_stats()
         self.stage._text = None
         self.on_position(int(self.position() * 1000))
+
+    def editor_text2_changed(self):
+        row = self.current_row()
+        if self.loading_editor or not (0 <= row < len(self.cues)):
+            return
+        self.cues[row].text2 = self.ed_text2.toPlainText().strip("\n")
+        self.table.blockSignals(True)
+        self._row_items(row, self.cues[row])
+        self.table.resizeRowToContents(row)
+        self.table.blockSignals(False)
 
     def editor_position_changed(self):
         row = self.current_row()
@@ -1835,8 +2006,11 @@ class MainWindow(QMainWindow):
                 return
             a, b = " ".join(words[:len(words) // 2]), " ".join(words[len(words) // 2:])
         mid = c.start + c.duration * len(a) / max(1, len(a) + len(b))
-        second = Cue(mid, c.end, b, c.position)
-        c.end, c.text = mid, a
+        w2 = c.text2.split()                            # the second language is split at the same proportion
+        k = round(len(w2) * len(a) / max(1, len(a) + len(b))) if len(w2) > 1 else len(w2)
+        k = min(max(k, 1), len(w2) - 1) if len(w2) > 1 else k
+        second = Cue(mid, c.end, b, c.position, " ".join(w2[k:]))
+        c.end, c.text, c.text2 = mid, a, " ".join(w2[:k])
         self.cues.insert(row + 1, second)
         self.refresh_table()
         self.select_cue(c)
@@ -1848,6 +2022,7 @@ class MainWindow(QMainWindow):
             return
         a, b = self.cues[row], self.cues[row + 1]
         a.text = a.text.rstrip() + "\n" + b.text.lstrip()
+        a.text2 = "\n".join(t for t in (a.text2.strip(), b.text2.strip()) if t)
         a.end = b.end
         del self.cues[row + 1]
         self.refresh_table()
@@ -1869,7 +2044,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ undo
 
     def _snapshot(self):
-        return tuple((c.start, c.end, c.text, c.position) for c in self.cues)
+        return tuple((c.start, c.end, c.text, c.position, c.text2) for c in self.cues)
 
     def reset_history(self):
         self.history, self.hist_i, self.hist_typing = [self._snapshot()], 0, None
@@ -1971,7 +2146,8 @@ class MainWindow(QMainWindow):
         return {"max_chars": self.spn_chars.value(), "max_lines": self.spn_lines.value(),
                 "min_dur": self.spn_min.value(), "max_dur": self.spn_max.value(),
                 "upper": self.chk_upper.isChecked(), "strip_music": self.chk_music.isChecked(),
-                "position": self.cmb_pos.currentData(), "mode": self.cmb_mode.currentData()}
+                "position": self.cmb_pos.currentData(), "mode": self.cmb_mode.currentData(),
+                "second_lang": self.cmb_second.currentData() or ""}
 
     def to_project(self) -> project.Project:
         return project.Project(media=self.media.path if self.media else "", raw=self.raw_cues,
@@ -2034,6 +2210,8 @@ class MainWindow(QMainWindow):
             self.chk_music.setChecked(bool(o["strip_music"]))
         self.cmb_pos.setCurrentIndex(max(0, self.cmb_pos.findData(o.get("position", "bottom"))))
         self.cmb_mode.setCurrentIndex(max(0, self.cmb_mode.findData(o.get("mode", "popon"))))
+        if "second_lang" in o or any(c.text2 for c in proj.cues):
+            self.set_second(str(o.get("second_lang") or "") or ("es" if any(c.text2 for c in proj.cues) else ""))
         self.raw_cues, self.raw_words, self.cues = proj.raw, proj.raw_words, proj.cues
         if proj.name:
             self.ed_name.setText(proj.name)
@@ -2095,6 +2273,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         self.settings.setValue("word_list", dlg.text())
+        self.settings.setValue("keep_terms", dlg.keep_text())
         if dlg.apply_now.isChecked() and self.cues:
             rules = self.rules()
             n = 0
@@ -2144,7 +2323,8 @@ class MainWindow(QMainWindow):
             with_708=self.chk_708.isChecked(), soft_track=self.chk_soft.isChecked(),
             burn_in=self.chk_burn.isChecked(), encoder=self.cmb_encoder.currentData() or "copy",
             quality=self.spn_quality.value(), position=self.cmb_pos.currentData(),
-            mode=self.cmb_mode.currentData(), style=self.burn_style)
+            mode=self.cmb_mode.currentData(), style=self.burn_style,
+            burn_lang=self.cmb_burn.currentData() if self.second_language() else "first")
 
     def update_state(self, *_):
         busy = self.busy()
@@ -2173,6 +2353,10 @@ class MainWindow(QMainWindow):
         for w in (self.chk_sei, self.chk_soft, self.chk_burn, self.cmb_container):
             w.setEnabled(has_video)
         self.chk_708.setEnabled(has_video and self.chk_sei.isChecked())
+        second = self.second_language()
+        self.cmb_second.setEnabled(not busy)
+        self.btn_second.setEnabled(not busy and has_cues and bool(second))
+        self.cmb_burn.setEnabled(has_video and self.chk_burn.isChecked() and bool(second))
         opt = self.video_options()
         container = self.cmb_container.currentData()
         self.chk_soft.setEnabled(has_video and container != "ts")
@@ -2193,6 +2377,8 @@ class MainWindow(QMainWindow):
                 encoding = True
             if opt.sei and self.spn_chars.value() > 32:
                 note += "\nCEA-608 lines longer than 32 characters are re-wrapped."
+            if opt.sei and second and not cea608.can_carry(second):
+                note += f"\nCEA-608 cannot show {self.second_name()}: it goes in 708 service 2 only, not CC3."
         self.cmb_encoder.setEnabled(has_video and opt is not None)
         self.spn_quality.setEnabled(has_video and opt is not None and (encoding or
                                     (self.cmb_encoder.currentData() or "copy") != "copy"))
@@ -2229,22 +2415,15 @@ class MainWindow(QMainWindow):
         keys = [k for k, c in self.fmt_checks.items() if c.isChecked()]
         targets = [(k, os.path.join(outdir, name + formats.FORMATS[k].ext)) for k in keys]
         second_lang = self.second_language()
+        self.gpu_wanted = False
         if second_lang:
-            if not self.require_pro("A second language"):
+            if any(c.text.strip() and not c.text2.strip() for c in self.cues) \
+                    and not self.prepare_translation("A second language"):
                 return
-            problem = translate.available()
-            if problem:
-                QMessageBox.warning(self, APP_NAME, problem)
-                return
-            if not translate.best_installed():
-                m = translate.MODELS[0]
-                if QMessageBox.question(
-                        self, APP_NAME, "Spanish needs a translation model, which is not on this computer yet.\n\n"
-                        f"Download it now ({m.size / 1e9:.1f} GB)? It is only downloaded once, and the "
-                        "translation itself runs on this computer.") != QMessageBox.Yes:
-                    return
             targets += [(k, os.path.join(outdir, f"{name}.{second_lang}{formats.FORMATS[k].ext}"))
-                        for k in keys if k != "mcc"]
+                        for k in keys if k != "mcc" and (k != "scc" or cea608.can_carry(second_lang))]
+            if "scc" in keys and cea608.can_carry(second_lang):
+                targets.append(("scc", os.path.join(outdir, f"{name}.{self.spoken_language()}-{second_lang}.scc")))
         vopt = self.video_options()
         video_out = None
         if vopt:
@@ -2260,8 +2439,9 @@ class MainWindow(QMainWindow):
                                     ) != QMessageBox.Yes:
                 return
 
-        cues = [Cue(c.start, c.end, c.text, c.position) for c in self.cues if c.text.strip()]
-        media, ffmpeg = self.media, self.ffmpeg_path
+        rows = [i for i, c in enumerate(self.cues) if c.text.strip()]
+        cues = [Cue(c.start, c.end, c.text, c.position, c.text2) for c in (self.cues[i] for i in rows)]
+        media, ffmpeg, gpu = self.media, self.ffmpeg_path, self.gpu_wanted
         spec = self.current_spec()
         spec.video = vopt
         self._save_options()
@@ -2270,13 +2450,17 @@ class MainWindow(QMainWindow):
         state = self.state_key()
 
         def work(job, progress, live):
-            second = pipeline.translate_second(job, cues, spec, progress, download=True)
-            res = pipeline.export_all(job, ffmpeg, media, cues, spec, outdir, name, progress, second)
-            return res.written, res.verified, len(second or [])
+            n = pipeline.fill_second(job, cues, spec, progress, download=True, gpu=gpu)
+            res = pipeline.export_all(job, ffmpeg, media, cues, spec, outdir, name, progress)
+            return res.written, res.verified, n, [c.text2 for c in cues]
 
         def done(result):
-            written, verified, spanish = result
-            self.saved_state = state
+            written, verified, spanish, texts = result
+            if spanish and len(self.cues) > max(rows, default=-1):       # show what was translated just now
+                for i, t in zip(rows, texts):
+                    self.cues[i].text2 = t
+                self.refresh_table()
+            self.saved_state = self.state_key() if spanish else state
             self.set_status(f"Export finished: {len(written)} file(s) in {outdir}")
             lines = "\n".join("•  " + os.path.basename(p) for p in written)
             extra = ""
@@ -2285,8 +2469,8 @@ class MainWindow(QMainWindow):
                          if verified else
                          "\n\nNote: the embedded captions could not be read back for verification.")
             if spanish:
-                extra += (f"\n\nSpanish: {spanish} captions added as the second language. It is a machine "
-                          "translation; have a Spanish reader check the .es file.")
+                extra += (f"\n\n{self.second_name()}: {spanish} captions were translated just now, unchecked. "
+                          "They are in the table; have someone who reads the language check them.")
             box = QMessageBox(self)
             box.setWindowTitle(APP_NAME)
             box.setIcon(QMessageBox.Information)

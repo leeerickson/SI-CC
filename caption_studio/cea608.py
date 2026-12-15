@@ -90,17 +90,34 @@ def normalize_text(s: str) -> str:
     return "".join(out)
 
 
+# Languages CEA-608 can show completely, and scripts it cannot show at all.
+FULL = {"en", "es", "fr", "de", "pt", "it", "nl", "da", "sv", "no", "fi", "ca", "id", "ms", "tl", "sw"}
+NOT_LATIN = {"ar", "bn", "bg", "zh", "el", "he", "hi", "ja", "ko", "fa", "ru", "sr", "th", "uk", "ur"}
+
+
+def can_carry(lang: str) -> bool:
+    """False for languages written in a script CEA-608 has no characters for."""
+    return lang not in NOT_LATIN
+
+
 def parity(b: int) -> int:
     """Apply odd parity to a 7-bit value."""
     b &= 0x7F
     return b | (0x80 if bin(b).count("1") % 2 == 0 else 0)
 
 
-def layout_cue(cue: Cue) -> List[str]:
-    """Return the rows of a cue, limited to 608 dimensions."""
+def layout_cue(cue: Cue, raw: bool = False) -> List[str]:
+    """Return the rows of a cue, limited to 608 dimensions.
+
+    ``raw`` keeps every character (for CEA-708, which can carry any script)."""
     rows: List[str] = []
     for ln in cue.lines:
-        ln = normalize_text(" ".join(ln.split()))
+        ln = " ".join(ln.split())
+        if raw and len(ln) > MAX_COLS and " " not in ln:
+            rows.extend(ln[i:i + MAX_COLS] for i in range(0, len(ln), MAX_COLS))
+            continue
+        if not raw:
+            ln = normalize_text(ln)
         if len(ln) <= MAX_COLS:
             rows.append(ln)
         else:
@@ -267,6 +284,70 @@ def schedule(cues: List[Cue], position: str = "bottom", align: str = "center",
     return slots
 
 
+def _channel2(unit: List[Pair]) -> List[Pair]:
+    """The same codes addressed to channel 2 (CC2): control codes move up by 8."""
+    return [((a + 8, b) if 0x10 <= a <= 0x17 else (a, b)) for a, b in unit]
+
+
+def schedule_two(first: List[Cue], second: List[Cue], position: str = "bottom", align: str = "center",
+                 mode: str = "popon") -> Dict[int, Pair]:
+    """One field-1 schedule carrying two languages: ``first`` on CC1 and ``second`` on CC2.
+
+    Both share the same two bytes a frame. Text belongs to whichever channel spoke last, so each
+    caption is sent as one unbroken block that starts with its own channel's control code."""
+    slots: Dict[int, Pair] = {}
+    rows = rollup_rows(mode)
+
+    def slot_of(t: float) -> int:
+        return int(Fraction(t).limit_denominator(100000) / SLOT)
+
+    def place(at: int, pairs: List[Pair]) -> int:
+        while any((at + k) in slots for k in range(len(pairs))):
+            at += 1
+        for k, p in enumerate(pairs):
+            slots[at + k] = p
+        return at + len(pairs)
+
+    def flat(units: List[List[Pair]], ch: int) -> List[Pair]:
+        return [p for u in units for p in (_channel2(u) if ch else u)]
+
+    tracks = [sorted(first, key=lambda c: c.start), sorted(second, key=lambda c: c.start)]
+    if rows:
+        base_row = 15 if position == "bottom" else rows
+        lines = sorted(((t, ch, text, clear) for ch in (0, 1) for t, text, clear in rollup_lines(tracks[ch])),
+                       key=lambda x: (x[0], x[1]))
+        cursor = [0, 0]
+        for t, ch, text, clear in lines:
+            block = flat([[RU[rows], RU[rows]], [CR, CR]] + _pac_units(base_row, 0) + _text_units(text), ch)
+            cursor[ch] = place(max(cursor[ch], slot_of(t)), block)
+            if clear:
+                end = max((c.end for c in tracks[ch] if c.start <= t + 1e-6), default=t)
+                place(max(cursor[ch], slot_of(end)), flat([[EDM, EDM]], ch))
+        return slots
+
+    jobs = sorted(((c.start, ch, i) for ch in (0, 1) for i, c in enumerate(tracks[ch])))
+    floor = [0, 0]                 # first slot each channel may load its next caption in
+    for _, ch, i in jobs:
+        cue = tracks[ch][i]
+        units = cue_units(cue, position, align)
+        if not units:
+            continue
+        block = flat(units, ch)
+        start_slot, end_slot = slot_of(cue.start), slot_of(cue.end)
+        # load in the latest free stretch that still ends before the caption is due, so the two
+        # languages queue up ahead of time instead of one making the other late
+        at = start_slot - len(block)
+        while at >= floor[ch] and any((at + k) in slots for k in range(len(block))):
+            at -= 1
+        cursor = place(at if at >= floor[ch] else floor[ch], block)
+        cursor = place(max(cursor, start_slot), flat([[EOC, EOC]], ch))
+        floor[ch] = cursor
+        nxt = tracks[ch][i + 1].start if i + 1 < len(tracks[ch]) else None
+        if nxt is None or nxt - cue.end > 0.12:
+            place(max(end_slot, cursor), flat([[EDM, EDM]], ch))
+    return slots
+
+
 # ---------------------------------------------------------------- SCC
 
 def _df_timecode(slot: int) -> str:
@@ -284,8 +365,9 @@ def _df_timecode(slot: int) -> str:
 
 
 def to_scc(cues: List[Cue], position: str = "bottom", align: str = "center",
-           hour_offset: int = 0, mode: str = "popon") -> str:
-    slots = schedule(cues, position, align, mode)
+           hour_offset: int = 0, mode: str = "popon", second: List[Cue] = None) -> str:
+    """``second`` adds a second language on CC2 (an SCC file holds one field, so not CC3)."""
+    slots = schedule_two(cues, second, position, align, mode) if second else schedule(cues, position, align, mode)
     out = ["Scenarist_SCC V1.0", ""]
     keys = sorted(slots)
     i = 0

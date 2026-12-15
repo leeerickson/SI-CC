@@ -23,7 +23,7 @@ MEDIA_EXT = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm", ".ts", ".mts", ".m
 
 # flags that switch the program into command-line mode
 _TRIGGERS = ("--help", "-h", "--version", "--formats", "--embed", "--soft", "--burn", "--outdir",
-             "--captions", "--project", "--check", "--watch", "--translate-to", "--spanish") + tuple("--" + k for k in formats.FORMATS)
+             "--captions", "--project", "--check", "--watch", "--translate-to", "--spanish", "--second-language") + tuple("--" + k for k in formats.FORMATS)
 
 
 def wants_cli(argv: List[str]) -> bool:
@@ -79,9 +79,13 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--translate-to", metavar="LIST",
                    help="also write caption files in these languages, e.g. es,fr (name.es.srt). "
                         "Needs a translation model downloaded in the app")
-    g.add_argument("--spanish", action="store_true",
-                   help="add Spanish as a second language: CC3 and 708 service 2 with --embed, a second "
-                        "track with --soft, in the MCC file, and name.es.* caption files")
+    g.add_argument("--second-language", metavar="CODE",
+                   help="add a second language, e.g. es: CC3 and 708 service 2 with --embed, a second "
+                        "track with --soft, in the MCC file, name.es.* caption files, and name.en-es.scc "
+                        "(CC1 + CC2) with --scc")
+    g.add_argument("--spanish", action="store_true", help="the same as --second-language es")
+    g.add_argument("--burn-language", choices=["first", "second", "both"],
+                   help="with --burn and a second language: which one is burned in (default: first)")
     g.add_argument("--translate-from", metavar="CODE", help="language of the captions (default: --language, or en)")
     g = p.add_argument_group("formatting")
     g.add_argument("--chars", type=int, metavar="N", help="characters per line")
@@ -173,10 +177,18 @@ def build_spec(a, s) -> pipeline.Spec:
         keys = ["srt"]
     to = [c.strip().lower() for c in (a.translate_to or "").split(",") if c.strip()]
     src = (a.translate_from or ("en" if whisper.translate else whisper.language) or "en").lower()
-    if to or a.spanish:
+    second = (a.second_language or ("es" if a.spanish else "")).strip().lower()
+    keep = []
+    if to or second:
         from . import translate
         if src not in translate.CODES:
             src = "en"
+        if second and second not in translate.CODES:
+            raise SystemExit("Unknown language for --second-language: " + second
+                             + "\nUse one of: " + " ".join(sorted(translate.CODES)))
+        keep = translate.keep_terms(s.value("keep_terms", "") or "", rules)
+        if video and second and second != src:
+            video.burn_lang = a.burn_language or "first"
         bad = [c for c in to if c not in translate.CODES]
         if bad:
             raise SystemExit("Unknown language for --translate-to: " + ", ".join(bad)
@@ -184,7 +196,7 @@ def build_spec(a, s) -> pipeline.Spec:
     return pipeline.Spec(whisper=whisper, reflow=reflow, rules=rules, formats=keys, video=video,
                          position=position, mode=mode, outdir=a.outdir or "", captions=a.captions or "",
                          project=a.project, translate_to=to, translate_from=src,
-                         second_lang="es" if a.spanish and src != "es" else "",
+                         second_lang=second if second != src else "", keep_terms=keep,
                          check=cuemod.CheckOptions(max_cps=float(s.value("check_cps", 20))))
 
 
