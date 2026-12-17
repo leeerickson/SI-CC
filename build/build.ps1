@@ -26,7 +26,7 @@ if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
 
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --name $name --icon $ico --splash $splash `
     --distpath $OutDir --workpath $work --specpath $work `
-    --paths $src --add-data "$src\fonts;fonts" --add-binary "$Ffmpeg;." `
+    --paths $src --add-data "$src\fonts;fonts" --add-data "$src\icons;icons" --add-binary "$Ffmpeg;." `
     --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib `
     --exclude-module PIL --exclude-module cv2 --collect-all ctranslate2 --hidden-import sentencepiece `
         --add-binary "$(Split-Path $py)\Lib\site-packages\sentencepiece.libs\*.dll;sentencepiece.libs" `
