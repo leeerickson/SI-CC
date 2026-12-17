@@ -65,7 +65,7 @@ if (Test-Path $spLibs) { $spArgs = @("--add-binary", "$spLibs\*.dll;sentencepiec
 function Invoke-Build([string]$mode, [string]$dist) {
     & $py -m PyInstaller --noconfirm --clean $mode --windowed --name $name --icon $ico --splash $splash `
         --distpath $dist --workpath "$work\w$mode" --specpath "$work\w$mode" --log-level WARN `
-        --paths $src --add-data "$src\fonts;fonts" --add-binary "$Ffmpeg;." `
+        --paths $src --add-data "$src\fonts;fonts" --add-data "$src\icons;icons" --add-binary "$Ffmpeg;." `
         --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib `
         --exclude-module PIL --exclude-module cv2 --collect-all ctranslate2 --hidden-import sentencepiece `
         @spArgs (Join-Path $src "SI Caption Studio.pyw")
