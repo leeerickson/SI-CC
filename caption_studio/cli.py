@@ -121,9 +121,9 @@ def _collect(inputs: List[str]) -> List[str]:
         if os.path.isdir(item):
             for name in sorted(os.listdir(item)):
                 if os.path.splitext(name)[1].lower() in MEDIA_EXT and "_captioned" not in name:
-                    out.append(os.path.join(item, name))
+                    out.append(os.path.abspath(os.path.join(item, name)))
         elif os.path.isfile(item):
-            out.append(item)
+            out.append(os.path.abspath(item))   # FFmpeg runs in a work folder, so relative paths would break
         else:
             raise SystemExit(f"Not found: {item}")
     return out
