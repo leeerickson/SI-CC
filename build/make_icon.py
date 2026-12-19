@@ -1,20 +1,14 @@
-"""Render the app icon to an .ico file for the executable."""
+"""Build the .ico for the executable and installer from the SI emblem art in icons/.
+
+16-48 px use the simple taskbar art (no streaks or tilt), larger sizes the full emblem."""
 import os
 import sys
 
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, root)
-
 from PIL import Image
-from PySide6.QtWidgets import QApplication
 
-from caption_studio import theme
-
-app = QApplication([])
-theme.load_fonts()
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = sys.argv[1]
-png = out + ".png"
-theme.app_icon().pixmap(256, 256).save(png, "PNG")
-Image.open(png).save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-os.remove(png)
+sizes = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+ims = [Image.open(os.path.join(root, "icons", f"emblem-{s}.png")).convert("RGBA") for s in sizes]
+ims[-1].save(out, format="ICO", sizes=[(s, s) for s in sizes], append_images=ims[:-1])
 print("icon:", out)
