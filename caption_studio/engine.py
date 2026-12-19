@@ -17,6 +17,8 @@ from . import cea708, formats, sei
 from .cues import Cue, parse_srt_or_vtt, parse_whisper_json
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+IS_MAC = sys.platform == "darwin"
+EXE = ".exe" if sys.platform == "win32" else ""
 
 Progress = Callable[[str, Optional[float]], None]     # (status text, 0..1 or None)
 
@@ -101,7 +103,8 @@ def capabilities(ffmpeg: str) -> Capabilities:
         caps.whisper_words = bool(re.search(r"^\s+max_len\s", opts, re.M))
         caps.whisper_translate = bool(re.search(r"^\s+translate\s", opts, re.M))
     enc = _run_text([ffmpeg, "-hide_banner", "-encoders"])
-    caps.encoders = [e for e in ("h264_nvenc", "hevc_nvenc", "libx264", "libx265", "h264_qsv", "h264_amf")
+    caps.encoders = [e for e in ("h264_nvenc", "hevc_nvenc", "h264_videotoolbox", "hevc_videotoolbox",
+                                 "libx264", "libx265", "h264_qsv", "h264_amf")
                      if re.search(rf"^\s*V\S*\s+{e}\s", enc, re.M)]
     return caps
 
@@ -121,17 +124,29 @@ def resource_dir() -> str:
 def find_ffmpeg(extra: List[str] = ()) -> List[str]:
     """Candidate ffmpeg executables, best guesses first."""
     here = app_dir()
-    downloaded = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-                              "SI Caption Studio", "ffmpeg", "ffmpeg.exe")
-    # order: one the user pointed at, one downloaded by the updater, the one
-    # embedded in the .exe, then anything lying next to the app
-    cands = list(extra) + [
-        downloaded,
-        os.path.join(resource_dir(), "ffmpeg.exe"),
-        os.path.join(here, "ffmpeg.exe"),
-        os.path.join(here, "bin", "ffmpeg.exe"),
-        r"F:\FFMPEG Tools\ffmpeg.exe",
-    ]
+    if IS_MAC:
+        # order: one the user pointed at, the one inside the Mac app (Contents/Frameworks or Resources),
+        # then Homebrew's (apps started from Finder don't get Homebrew on PATH)
+        contents = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
+        cands = list(extra) + [
+            os.path.join(resource_dir(), "ffmpeg", "ffmpeg"),
+            os.path.join(contents, "Resources", "ffmpeg", "ffmpeg"),
+            os.path.join(here, "ffmpeg"),
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+        ]
+    else:
+        downloaded = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                                  "SI Caption Studio", "ffmpeg", "ffmpeg.exe")
+        # order: one the user pointed at, one downloaded by the updater, the one
+        # embedded in the .exe, then anything lying next to the app
+        cands = list(extra) + [
+            downloaded,
+            os.path.join(resource_dir(), "ffmpeg.exe"),
+            os.path.join(here, "ffmpeg.exe"),
+            os.path.join(here, "bin", "ffmpeg.exe"),
+            r"F:\FFMPEG Tools\ffmpeg.exe",
+        ]
     on_path = shutil.which("ffmpeg")
     if on_path:
         cands.append(on_path)
@@ -384,9 +399,23 @@ _SUB_CODEC = {"mp4": "mov_text", "mov": "mov_text", "mkv": "subrip"}
 _MUX_FORMAT = {"mp4": "mp4", "mov": "mov", "mkv": "matroska", "ts": "mpegts"}
 
 
+def default_encoder() -> str:
+    """The hardware encoder used when a re-encode is needed but 'copy' was picked."""
+    return "h264_videotoolbox" if IS_MAC else "h264_nvenc"
+
+
 def _encode_args(encoder: str, quality: int) -> List[str]:
     # H.264 is kept 8-bit for compatibility; HEVC keeps the source bit depth (HDR)
     pix = ["-pix_fmt", "yuv420p"] if "264" in encoder else []
+    if encoder.endswith("_videotoolbox"):
+        import platform
+        if platform.machine() == "arm64":   # constant quality needs Apple Silicon; map the CRF-style number
+            rate = ["-q:v", str(max(1, min(100, int(round(105 - 2.5 * quality)))))]
+        else:
+            rate = ["-b:v", f"{max(4, int(round(40 * 0.88 ** (quality - 14))))}M"]
+        if "hevc" in encoder:
+            rate += ["-tag:v", "hvc1"]
+        return ["-c:v", encoder] + rate + pix
     if encoder.endswith("_nvenc"):
         return ["-c:v", encoder, "-preset", "p5", "-rc", "vbr", "-cq", str(quality), "-b:v", "0"] + pix
     if encoder in ("libx264", "libx265"):
@@ -523,9 +552,9 @@ def make_video(job: Job, ffmpeg: str, source: MediaInfo, cues: List[Cue], opt: V
         can_copy = source.vcodec in ("h264", "hevc")
         encoder = opt.encoder
         if opt.burn_in and encoder == "copy":
-            encoder = "h264_nvenc"
+            encoder = default_encoder()
         if opt.sei and encoder == "copy" and not can_copy:
-            encoder = "h264_nvenc"
+            encoder = default_encoder()
         vf: List[str] = []
         if opt.burn_in:
             with open(os.path.join(work, "burn.ass"), "w", encoding="utf-8") as fh:
