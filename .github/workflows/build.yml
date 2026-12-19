@@ -227,8 +227,11 @@ jobs:
           curl -sSfL --retry 3 -o check/ggml-tiny.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
           vendor/ffmpeg/ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=s=1280x720:r=30000/1001 -i check/speech.wav \
             -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest check/clip.mp4
+          # CPU here: the build machines are virtual Macs whose GPU (Metal) is limited; real Macs use the GPU
           vendor/ffmpeg/ffmpeg -hide_banner -v info -i check/speech.wav \
-            -af "whisper=model=check/ggml-tiny.en.bin:language=en:queue=3:destination=check/direct.srt:format=srt" -f null - 2>&1 | tail -8
+            -af "whisper=model=check/ggml-tiny.en.bin:language=en:queue=3:use_gpu=0:destination=check/direct.srt:format=srt" \
+            -f null - > check/direct.log 2>&1 || { echo "ffmpeg exit $?"; tail -40 check/direct.log; exit 1; }
+          grep -v "^ggml_metal" check/direct.log | tail -15
           echo "--- direct.srt"; cat check/direct.srt || true
           grep -qiE "fox|caption|lazy dog" check/direct.srt || { echo "Whisper did not transcribe the test clip"; exit 1; }
 
@@ -262,7 +265,7 @@ jobs:
           set -e
           APP="dist/SI Caption Studio.app"
           "$APP/Contents/MacOS/SI Caption Studio" check/clip.mp4 --srt --scc --embed --model check/ggml-tiny.en.bin \
-            --language en --vad off --outdir check/out --log check/app.log || { cat check/app.log; exit 1; }
+            --language en --vad off --cpu --outdir check/out --log check/app.log || { cat check/app.log; exit 1; }
           cat check/app.log | tail -20
           ls -la check/out
           cat check/out/*.srt
