@@ -266,8 +266,9 @@ jobs:
         run: |
           set -e
           APP="dist/SI Caption Studio.app"
-          "$APP/Contents/MacOS/SI Caption Studio" check/clip.mp4 --srt --scc --embed --model check/ggml-tiny.en.bin \
-            --language en --vad off --cpu --outdir check/out --log check/app.log || { cat check/app.log; exit 1; }
+          C="$PWD/check"
+          "$APP/Contents/MacOS/SI Caption Studio" "$C/clip.mp4" --srt --scc --embed --model "$C/ggml-tiny.en.bin" \
+            --language en --vad off --cpu --outdir "$C/out" --log "$C/app.log" || { cat check/app.log; exit 1; }
           cat check/app.log | tail -20
           ls -la check/out
           cat check/out/*.srt

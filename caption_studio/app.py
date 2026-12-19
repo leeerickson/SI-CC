@@ -2500,6 +2500,8 @@ def apply_theme(app: QApplication) -> None:
 
 def close_unpack_screen():
     """The packaged program shows a still picture while it unpacks; take it down."""
+    if sys.platform != "win32":             # only the Windows build has the unpack picture
+        return
     try:
         import pyi_splash
         pyi_splash.close()
