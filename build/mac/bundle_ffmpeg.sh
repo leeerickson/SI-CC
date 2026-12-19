@@ -27,6 +27,22 @@ for f in "$OUT/ffmpeg" "$OUT"/libggml-*.so "$OUT"/libs/*.dylib; do
   if otool -L "$f" | tail -n +2 | grep -E "/opt/homebrew|/usr/local/(opt|Cellar|lib)"; then echo "  ^ in $f"; bad=1; fi
 done
 [ $bad = 0 ] || { echo "some libraries still load from Homebrew"; exit 1; }
+# ggml first looks for its back ends in the folder Homebrew built it for (…/Cellar/ggml/<v>/libexec). On a Mac
+# that has Homebrew's ggml, that would load Homebrew's back ends next to our libggml-base: two copies, and a crash.
+# Point that built-in folder somewhere that never exists, so ggml uses the back ends beside our ffmpeg.
+python3 - "$OUT"/libs/libggml*.dylib <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    new, n = re.subn(rb"(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)(/[^\x00]*?ggml[^\x00]*?libexec)",
+                     lambda m: b"/" + b"x" * (len(m.group(1)) - 1) + m.group(2), data)
+    if n:
+        open(path, "wb").write(new)
+        print(f"{path}: pointed {n} built-in back-end folder(s) away from Homebrew")
+PY
+if strings "$OUT"/libs/libggml*.dylib | grep -E "^/(opt/homebrew|usr/local).*ggml.*libexec"; then
+  echo "a Homebrew back-end folder is still built into ggml"; exit 1
+fi
 # dylibbundler's edits break the old signatures: re-sign ad hoc so the files run (the release signing replaces this)
 for f in "$OUT/ffmpeg" "$OUT"/libggml-*.so "$OUT"/libs/*.dylib; do codesign --force -s - "$f"; done
 echo "$(ls "$OUT/libs" | wc -l | tr -d ' ') libraries, $(du -sh "$OUT" | cut -f1) in all"

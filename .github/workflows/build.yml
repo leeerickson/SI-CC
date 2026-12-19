@@ -232,6 +232,8 @@ jobs:
             -af "whisper=model=check/ggml-tiny.en.bin:language=en:queue=3:use_gpu=0:destination=check/direct.srt:format=srt" \
             -f null - > check/direct.log 2>&1 || { echo "ffmpeg exit $?"; tail -40 check/direct.log; exit 1; }
           grep -v "^ggml_metal" check/direct.log | tail -15
+          grep "load_backend" check/direct.log
+          if grep "load_backend" check/direct.log | grep -v "vendor/ffmpeg"; then echo "ggml loaded a back end from outside the bundle"; exit 1; fi
           echo "--- direct.srt"; cat check/direct.srt || true
           grep -qiE "fox|caption|lazy dog" check/direct.srt || { echo "Whisper did not transcribe the test clip"; exit 1; }
 
