@@ -66,7 +66,12 @@ STAGE=$(mktemp -d)
 ditto "$APP" "$STAGE/$NAME"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$BASE.dmg"
-hdiutil create -volname "${NAME%.app}" -srcfolder "$STAGE" -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$BASE.dmg" >/dev/null
+# hdiutil sometimes fails with "Resource busy" on build machines: try a few times
+for try in 1 2 3 4 5; do
+  if hdiutil create -volname "${NAME%.app}" -srcfolder "$STAGE" -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$BASE.dmg" >/dev/null; then break; fi
+  [ $try = 5 ] && { echo "hdiutil create failed 5 times"; exit 1; }
+  echo "hdiutil create failed (try $try), retrying"; sleep $((try * 5))
+done
 rm -rf "$STAGE"
 if [ -n "${MAC_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp -s "$MAC_SIGN_IDENTITY" "$BASE.dmg"
