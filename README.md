@@ -21,6 +21,13 @@ download one (Large v3 is the most accurate; an NVIDIA GPU makes it much faster)
 The downloads are not code-signed yet, so Windows SmartScreen may warn on first run
 ("More info" > "Run anyway").
 
+**Mac (Apple Silicon, macOS 13 or newer):** download `SI-Caption-Studio-x.y.z-mac-Apple-Silicon.dmg`,
+open it and drag the app to Applications. FFmpeg with Whisper is built in, and Whisper runs on the Mac's
+GPU (Metal). Download a model in **Settings** as on Windows. The video encoders are Apple VideoToolbox
+(hardware) and x264/x265. Until the Mac build is notarized, right-click the app and choose **Open** the
+first time. On a Mac, new versions are downloaded from the release page (the app opens it for you), and
+FFmpeg updates with the app.
+
 ## Updating
 
 The app looks for a new version when it starts and shows an **Update** button in the header.
@@ -118,6 +125,16 @@ An FFmpeg build with the `whisper` filter is needed (FFmpeg 8 or newer, "full" b
 gyan.dev); Settings can download it.
 
 ## Build a release
+
+The Mac app is built by the `mac` job in `.github/workflows/build.yml`: it bundles Homebrew's
+`ffmpeg-full` (`build/mac/bundle_ffmpeg.sh`), checks Whisper transcribes a spoken test clip, builds the
+app with PyInstaller, captions the clip with the built app's command line, then signs and packages it
+(`build/mac/mac-package.sh`). With the `MAC_CERT_P12_BASE64`, `MAC_CERT_PASSWORD`, `APPLE_ID`,
+`APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` secrets (the same ones StreamScope uses) it is signed with the
+Developer ID certificate and notarized; without them it's ad-hoc signed. Intel Macs aren't built: Homebrew
+makes `ffmpeg-full` for Apple Silicon only.
+
+### Windows
 
 Needs Python 3.12, `pip install PySide6 pyinstaller pillow`, and Inno Setup 6
 (`winget install JRSoftware.InnoSetup`).

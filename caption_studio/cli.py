@@ -63,7 +63,7 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--soft", action="store_true", help="add a selectable subtitle track")
     g.add_argument("--burn", action="store_true", help="burn the captions into the picture")
     g.add_argument("--container", choices=["mp4", "mov", "mkv", "ts"])
-    g.add_argument("--encoder", choices=["copy", "h264_nvenc", "libx264", "hevc_nvenc", "libx265"])
+    g.add_argument("--encoder", choices=["copy", "h264_nvenc", "h264_videotoolbox", "libx264", "hevc_nvenc", "hevc_videotoolbox", "libx265"])
     g.add_argument("--quality", type=int, metavar="N", help="CQ / CRF, lower is better (default 20)")
     g = p.add_argument_group("transcription")
     g.add_argument("--captions", metavar="FILE", help="use this SRT/VTT file instead of transcribing")
@@ -121,9 +121,9 @@ def _collect(inputs: List[str]) -> List[str]:
         if os.path.isdir(item):
             for name in sorted(os.listdir(item)):
                 if os.path.splitext(name)[1].lower() in MEDIA_EXT and "_captioned" not in name:
-                    out.append(os.path.join(item, name))
+                    out.append(os.path.abspath(os.path.join(item, name)))
         elif os.path.isfile(item):
-            out.append(item)
+            out.append(os.path.abspath(item))   # FFmpeg runs in a work folder, so relative paths would break
         else:
             raise SystemExit(f"Not found: {item}")
     return out

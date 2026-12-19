@@ -50,9 +50,9 @@ LANGUAGES = [
 ]
 ENCODERS = [
     ("Copy original (no re-encode)", "copy"),
-    ("H.264 - NVIDIA NVENC", "h264_nvenc"),
+    ("H.264 - Apple VideoToolbox", "h264_videotoolbox") if sys.platform == "darwin" else ("H.264 - NVIDIA NVENC", "h264_nvenc"),
     ("H.264 - x264 (CPU)", "libx264"),
-    ("HEVC - NVIDIA NVENC", "hevc_nvenc"),
+    ("HEVC - Apple VideoToolbox", "hevc_videotoolbox") if sys.platform == "darwin" else ("HEVC - NVIDIA NVENC", "hevc_nvenc"),
     ("HEVC - x265 (CPU)", "libx265"),
 ]
 CONTAINERS = [("MP4", "mp4"), ("QuickTime MOV", "mov"), ("Matroska MKV", "mkv"), ("MPEG-TS", "ts")]
@@ -254,11 +254,13 @@ class SettingsDialog(QDialog):
         cl.addWidget(muted("A new build is only switched to after it passes a Whisper check. "
                            "The previous one is kept for Roll back."))
         self.ffmpeg = QLineEdit(win.ffmpeg_custom)
-        self.ffmpeg.setPlaceholderText("Optional: use my own ffmpeg.exe instead")
+        self.ffmpeg.setPlaceholderText("Optional: use my own ffmpeg instead" if engine.IS_MAC
+                                       else "Optional: use my own ffmpeg.exe instead")
         b = QPushButton("…")
         b.setObjectName("Tool")
         b.setFixedWidth(34)
-        b.clicked.connect(lambda: self._browse(self.ffmpeg, "ffmpeg.exe (ffmpeg.exe)"))
+        b.clicked.connect(lambda: self._browse(self.ffmpeg, "All files (*)" if engine.IS_MAC
+                                                else "ffmpeg.exe (ffmpeg.exe)"))
         row = QHBoxLayout()
         row.addWidget(self.ffmpeg, 1)
         row.addWidget(b)
@@ -380,13 +382,14 @@ class SettingsDialog(QDialog):
         else:
             self.lbl_ffmpeg.setText(f"<span style='color:{theme.BAD}'>No working FFmpeg found.</span> "
                                     "Use Update to download one.")
-        kinds = {"installed": "installed copy", "portable": "portable copy", "source": "running from source"}
+        kinds = {"installed": "installed copy", "portable": "portable copy", "source": "running from source",
+                 "mac": "Mac app"}
         text = f"Version <b>{VERSION}</b><br><span style='color:{theme.MUTED}'>{kinds[appupdate.kind()]}</span>"
         if self.release and self.release.newer:
             text = (f"Version <b>{VERSION}</b>  ·  <span style='color:{theme.AMBER}'>version "
                     f"{self.release.version} is available</span>"
                     f"<br><span style='color:{theme.MUTED}'>{kinds[appupdate.kind()]}</span>")
-            self.btn_app.setText(f"Install {self.release.version} and restart" if appupdate.frozen()
+            self.btn_app.setText(f"Install {self.release.version} and restart" if appupdate.can_self_update()
                                  else "Open download page")
             self.btn_app.setToolTip(self.release.notes[:600])
         else:
@@ -458,6 +461,10 @@ class SettingsDialog(QDialog):
     # ---- actions
 
     def update_ffmpeg(self, channel: str):
+        if engine.IS_MAC:
+            self.lbl_task.setText("On a Mac, FFmpeg (with Whisper) comes inside the app and updates with it. "
+                                  "To use a different FFmpeg, enter its path below.")
+            return
         current = downloader.installed_ffmpeg_tag()
         using_downloaded = os.path.normcase(self.win.caps.path or "") == os.path.normcase(downloader.ffmpeg_path())
 
@@ -511,8 +518,8 @@ class SettingsDialog(QDialog):
 
             self.run(work, finished)
             return
-        if not appupdate.frozen():
-            QDesktopServices.openUrl(QUrl(rel.page))
+        if not appupdate.can_self_update():
+            QDesktopServices.openUrl(QUrl(rel.url or rel.page))
             return
         if self.win.unsaved_work():
             ask = QMessageBox.question(self, APP_NAME, "The app will close and restart to update.\n\n"
@@ -1265,7 +1272,8 @@ class MainWindow(QMainWindow):
         folders = [downloader.models_dir(), engine.app_dir(), os.path.join(engine.app_dir(), "models")]
         if self.ffmpeg_path:
             folders.append(os.path.dirname(self.ffmpeg_path))
-        folders.append(r"F:\FFMPEG Tools")
+        if not engine.IS_MAC:
+            folders.append(r"F:\FFMPEG Tools")
         return folders
 
     def detect_tools(self):
@@ -2479,7 +2487,7 @@ class MainWindow(QMainWindow):
             box.addButton(QMessageBox.Ok)
             box.exec()
             if box.clickedButton() is openb:
-                os.startfile(outdir)
+                QDesktopServices.openUrl(QUrl.fromLocalFile(outdir))
 
         self.run_task(work, done)
 
@@ -2492,6 +2500,8 @@ def apply_theme(app: QApplication) -> None:
 
 def close_unpack_screen():
     """The packaged program shows a still picture while it unpacks; take it down."""
+    if sys.platform != "win32":             # only the Windows build has the unpack picture
+        return
     try:
         import pyi_splash
         pyi_splash.close()
