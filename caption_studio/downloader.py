@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import re
 import shutil
 import urllib.error
@@ -27,6 +28,8 @@ Progress = Callable[[str, Optional[float]], None]
 # ---------------------------------------------------------------- locations
 
 def data_dir() -> str:
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "SI Caption Studio")
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(base, "SI Caption Studio")
 

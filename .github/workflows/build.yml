@@ -180,3 +180,160 @@ jobs:
           path: |
             dist/SI-Caption-Studio-*-Setup.exe
             dist/SI-Caption-Studio-*-Portable.zip
+
+  # macOS (Apple Silicon): "SI Caption Studio.app" with FFmpeg + Whisper inside, as a .dmg and a .zip.
+  # FFmpeg is Homebrew's ffmpeg-full (it has the Whisper filter; Homebrew builds it for Apple Silicon only),
+  # made self-contained by build/mac/bundle_ffmpeg.sh. Whisper runs on the Mac's GPU through Metal.
+  # Signed with the Developer ID certificate and notarized by Apple when these secrets exist (the same five
+  # StreamScope uses); otherwise ad-hoc signed:
+  #   MAC_CERT_P12_BASE64, MAC_CERT_PASSWORD, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID
+  mac:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HAS_MAC_CERT: ${{ secrets.MAC_CERT_P12_BASE64 != '' }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Version
+        run: |
+          v=$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' caption_studio/__init__.py)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$v" ]]; then echo "Tag does not match __version__ $v"; exit 1; fi
+
+      - name: FFmpeg with Whisper (Homebrew ffmpeg-full), made self-contained
+        run: |
+          brew install ffmpeg-full dylibbundler
+          build/mac/bundle_ffmpeg.sh vendor/ffmpeg
+          vendor/ffmpeg/ffmpeg -hide_banner -version | head -1
+          vendor/ffmpeg/ffmpeg -hide_banner -filters | grep -E '\swhisper\s' || { echo "no Whisper filter"; exit 1; }
+          { echo "FFmpeg from Homebrew's ffmpeg-full formula (https://formulae.brew.sh/formula/ffmpeg-full), source: https://ffmpeg.org"; echo; vendor/ffmpeg/ffmpeg -hide_banner -L; } > vendor/ffmpeg/FFMPEG-LICENSE.txt
+
+      - name: Whisper check with the bundled FFmpeg (spoken test clip, tiny model)
+        run: |
+          set -e
+          mkdir -p check
+          TEXT="Welcome to the caption test. The quick brown fox jumps over the lazy dog. Closed captions help everyone follow along."
+          say -v Samantha -o check/speech-raw.aiff "$TEXT" || say -o check/speech-raw.aiff "$TEXT"
+          # a second of silence before and five after, so every word lands well inside Whisper's passes
+          vendor/ffmpeg/ffmpeg -hide_banner -v error -y -i check/speech-raw.aiff -af "adelay=1000:all=1,apad=pad_dur=5" -ar 48000 check/speech.wav
+          curl -sSfL --retry 3 -o check/ggml-tiny.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+          vendor/ffmpeg/ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=s=1280x720:r=30000/1001 -i check/speech.wav \
+            -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest check/clip.mp4
+          # CPU here: the build machines are virtual Macs whose GPU (Metal) is limited; real Macs use the GPU
+          vendor/ffmpeg/ffmpeg -hide_banner -v info -i check/speech.wav \
+            -af "whisper=model=check/ggml-tiny.en.bin:language=en:queue=3:use_gpu=0:destination=check/direct.srt:format=srt" \
+            -f null - > check/direct.log 2>&1 || { echo "ffmpeg exit $?"; tail -40 check/direct.log; exit 1; }
+          grep -v "^ggml_metal" check/direct.log | tail -15
+          grep "load_backend" check/direct.log
+          if grep "load_backend" check/direct.log | grep -v "vendor/ffmpeg"; then echo "ggml loaded a back end from outside the bundle"; exit 1; fi
+          echo "--- direct.srt"; cat check/direct.srt || true
+          grep -qiE "fox|caption|lazy dog" check/direct.srt || { echo "Whisper did not transcribe the test clip"; exit 1; }
+
+      - name: Build SI Caption Studio.app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -e
+          python -m pip install --upgrade pip
+          python -m pip install -r build/requirements.txt
+          python build/make_icon.py "$RUNNER_TEMP/app.ico"
+          python -m PyInstaller --noconfirm --clean --windowed --name "SI Caption Studio" --icon "$RUNNER_TEMP/app.ico" \
+            --osx-bundle-identifier com.streamingidiot.sicaptionstudio \
+            --paths . --add-data "fonts:fonts" \
+            --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib \
+            --exclude-module PIL --exclude-module cv2 --collect-all ctranslate2 --hidden-import sentencepiece \
+            "SI Caption Studio.pyw"
+          APP="dist/SI Caption Studio.app"
+          # FFmpeg goes in as a folder (program + its libraries), outside PyInstaller's own library handling
+          ditto vendor/ffmpeg "$APP/Contents/Resources/ffmpeg"
+          PL="$APP/Contents/Info.plist"
+          plutil -replace CFBundleDisplayName -string "SI Caption Studio" "$PL"
+          plutil -replace CFBundleShortVersionString -string "$VERSION" "$PL"
+          plutil -replace CFBundleVersion -string "$VERSION" "$PL"
+          plutil -replace LSMinimumSystemVersion -string "13.0" "$PL"
+          plutil -replace NSHighResolutionCapable -bool true "$PL"
+          du -sh "$APP"
+
+      - name: Caption the test clip with the built app (command line, bundled FFmpeg)
+        run: |
+          set -e
+          APP="dist/SI Caption Studio.app"
+          C="$PWD/check"
+          "$APP/Contents/MacOS/SI Caption Studio" "$C/clip.mp4" --srt --scc --embed --model "$C/ggml-tiny.en.bin" \
+            --language en --vad off --cpu --outdir "$C/out" --log "$C/app.log" || { cat check/app.log; exit 1; }
+          cat check/app.log | tail -20
+          ls -la check/out
+          cat check/out/*.srt
+          grep -qiE "fox|caption|lazy dog" check/out/*.srt || { echo "the app's captions miss the spoken words"; exit 1; }
+          grep -q "Resources/ffmpeg/ffmpeg" check/app.log || echo "(log does not name the FFmpeg path)"
+
+      - name: Start the app for 20 s
+        run: |
+          APP="dist/SI Caption Studio.app"
+          "$APP/Contents/MacOS/SI Caption Studio" & PID=$!
+          sleep 20
+          if kill -0 $PID 2>/dev/null; then echo "still running after 20 s"; kill $PID; else echo "EXITED EARLY"; exit 1; fi
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        if: ${{ env.HAS_MAC_CERT == 'true' }}
+        env:
+          P12_B64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"; KCPASS=$(uuidgen)
+          echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          ID=$(security find-identity -v -p codesigning "$KC" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          [ -n "$ID" ] || { echo "No 'Developer ID Application' identity in the .p12"; exit 1; }
+          echo "MAC_SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize and package (.dmg and .zip)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          build/mac/mac-package.sh "dist/SI Caption Studio.app" build/mac/entitlements.plist "out-mac/SI-Caption-Studio-$VERSION-mac-Apple-Silicon"
+          ls -la out-mac
+
+      - name: Remove the temporary keychain
+        if: ${{ always() && env.HAS_MAC_CERT == 'true' }}
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+      - name: Attach to the release (version tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the Windows job creates the release; wait for it if it isn't there yet
+          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$GITHUB_REF_NAME" out-mac/*.dmg out-mac/*.zip --clobber
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: SI-Caption-Studio-mac
+          retention-days: 7
+          compression-level: 0
+          path: |
+            out-mac/*.dmg
+            out-mac/*.zip
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: SI-Caption-Studio-mac-check
+          retention-days: 7
+          path: check/

@@ -38,7 +38,14 @@ def is_installed() -> bool:
 def kind() -> str:
     if not frozen():
         return "source"
+    if sys.platform == "darwin":
+        return "mac"
     return "installed" if is_installed() else "portable"
+
+
+def can_self_update() -> bool:
+    """The Windows copies replace themselves; the Mac app is updated from its disk image by hand."""
+    return frozen() and sys.platform == "win32"
 
 
 def version_tuple(text: str) -> Tuple[int, ...]:
@@ -71,7 +78,11 @@ def latest_release() -> Release:
         raise engine.EngineError(downloader._friendly(e))
     rel = Release(data.get("tag_name", "").lstrip("vV"), (data.get("body") or "").strip(),
                   data.get("html_url") or RELEASES_PAGE)
-    suffix = "-setup.exe" if is_installed() else "-portable.zip"
+    if sys.platform == "darwin":
+        import platform
+        suffix = "-mac-apple-silicon.dmg" if platform.machine() == "arm64" else "-mac-intel.dmg"
+    else:
+        suffix = "-setup.exe" if is_installed() else "-portable.zip"
     for asset in data.get("assets", []):
         if asset.get("name", "").lower().endswith(suffix):
             digest = asset.get("digest") or ""
