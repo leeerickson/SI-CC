@@ -26,6 +26,13 @@ CYAN = "#3fd4f2"
 VIOLET = "#9b6bff"
 GREEN = "#3ee08f"
 RED = "#ff4d5e"
+# SI Caption Studio's own pair in the Broadcast Tools icon family (icon, wordmark, focus)
+CC_A = "#ff5fb4"
+CC_B = "#ff8a6a"
+# the shared one-loud-action pill of every Broadcast Tools app (peach to gold, navy text)
+PILL_A = "#f6a58a"
+PILL_B = "#f4c66e"
+PILL_INK = "#14183c"
 
 # names used by the rest of the app
 BG = GLASS
@@ -57,8 +64,8 @@ def load_fonts() -> None:
 
 
 def stylesheet(check_png: str) -> str:
-    primary = f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PINK_HOT}, stop:1 {AMBER})"
-    primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ff79a3, stop:1 #ffc266)"
+    primary = f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PILL_A}, stop:1 {PILL_B})"
+    primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #f8b49d, stop:1 #f7d083)"
     panel = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PANEL_TOP}, stop:1 {PANEL_BOTTOM})"
     return f"""
 * {{ font-family: '{FAMILY}', 'Segoe UI'; font-size: 13px; color: {TEXT}; }}
@@ -84,12 +91,12 @@ QPushButton {{ background: {PILL}; border: 1px solid {EDGE}; border-radius: 14px
 QPushButton:hover {{ background: {PILL_HOVER}; border-color: {EDGE_STRONG}; }}
 QPushButton:pressed {{ background: {FIELD}; }}
 QPushButton:disabled {{ color: #6c6e96; background: #2c2a55; border-color: rgba(255,255,255,0.06); }}
-QPushButton#Primary {{ background: {primary}; border: none; color: #2a0f2a; font-weight: 600;
+QPushButton#Primary {{ background: {primary}; border: none; color: {PILL_INK}; font-weight: 600;
                        font-size: 14px; padding: 9px 14px; border-radius: 17px; }}
 QPushButton#Primary:hover {{ background: {primary_hover}; }}
 QPushButton#Primary:disabled {{ background: #3a3560; color: #7d7fa8; }}
 LicenseDialog QPushButton:default, RequestDialog QPushButton:default {{
-    background: {primary}; border: none; color: #2a0f2a; font-weight: 600; }}
+    background: {primary}; border: none; color: {PILL_INK}; font-weight: 600; }}
 LicenseDialog QPushButton:default:hover, RequestDialog QPushButton:default:hover {{ background: {primary_hover}; }}
 QPushButton#Drop {{ background: {GLASS}; border: 1px dashed rgba(255,255,255,0.25); border-radius: 12px;
                     padding: 9px 10px; color: {MUTED}; }}
@@ -97,7 +104,7 @@ QPushButton#Drop:hover {{ border-color: {PINK}; color: {TEXT}; }}
 QPushButton#Tool {{ padding: 4px 12px; font-size: 12px; border-radius: 12px; }}
 QPushButton#Play {{ border-radius: 16px; min-width: 32px; max-width: 32px; min-height: 32px;
                     max-height: 32px; padding: 0; font-size: 13px; background: {primary};
-                    border: none; color: #2a0f2a; }}
+                    border: none; color: {PILL_INK}; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background: {FIELD}; border: 1px solid {EDGE}; border-radius: 14px; padding: 5px 12px;
@@ -155,47 +162,37 @@ QDialogButtonBox QPushButton {{ min-width: 70px; }}
 """
 
 
+def _emblem_dir() -> str:
+    import sys
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "icons")
+
+
+_EMBLEM_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+
+
+def _emblem(size: int) -> QPixmap:
+    """The SI emblem art for a size: 16-48 px are the simple taskbar art, larger ones the full emblem."""
+    best = next((s for s in _EMBLEM_SIZES if s >= size), 256)
+    return QPixmap(os.path.join(_emblem_dir(), f"emblem-{best}.png"))
+
+
 def _tile(p: QPainter, area: QRectF, glyph: str = "CC") -> None:
-    """The SI logo tile: tilted gradient square with speed streaks."""
+    """The SI emblem (Broadcast Tools icon family): tilted pink-to-coral tile, speed streaks, CC glyph.
+    Drawn square and centred in the area. `glyph` is kept for callers; the art carries the CC."""
     s = min(area.width(), area.height())
-    side = s * 0.68
-    cx, cy = area.center().x() + s * 0.09, area.center().y()
-    tile = QRectF(cx - side / 2, cy - side / 2, side, side)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(PINK))
-    for i in range(3):
-        y = tile.top() + tile.height() * (0.28 + 0.22 * i)
-        ln = s * (0.30 if i == 1 else 0.20)
-        p.drawRoundedRect(QRectF(tile.left() - ln - s * 0.02, y - s * 0.025, ln, s * 0.05), s * 0.025, s * 0.025)
+    target = QRectF(area.center().x() - s / 2, area.center().y() - s / 2, s, s)
+    pm = _emblem(max(64, int(s * 2)))
     p.save()
-    p.translate(cx, cy)
-    p.rotate(-7)
-    p.translate(-cx, -cy)
-    g = QLinearGradient(tile.topLeft(), tile.bottomRight())
-    g.setColorAt(0, QColor(AMBER))
-    g.setColorAt(1, QColor(PINK))
-    p.setBrush(g)
-    p.setPen(QPen(QColor(255, 255, 255, 60), max(1.0, s * 0.02)))
-    p.drawRoundedRect(tile, s * 0.17, s * 0.17)
-    f = QFont(FAMILY)
-    f.setPixelSize(max(6, int(side * 0.50)))
-    f.setWeight(QFont.DemiBold)
-    p.setFont(f)
-    p.setPen(QColor("white"))
-    p.drawText(tile, Qt.AlignCenter, glyph)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.drawPixmap(target, pm, QRectF(pm.rect()))
     p.restore()
 
 
 def app_icon() -> QIcon:
     icon = QIcon()
-    for size in (16, 24, 32, 48, 64, 128, 256):
-        pm = QPixmap(size, size)
-        pm.fill(Qt.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        _tile(p, QRectF(0, 0, size, size))
-        p.end()
-        icon.addPixmap(pm)
+    for size in _EMBLEM_SIZES:
+        icon.addPixmap(_emblem(size))
     return icon
 
 
@@ -226,8 +223,8 @@ class TitleWidget(QWidget):
         x2 = x + fm.horizontalAdvance("SI ")
         w2 = fm.horizontalAdvance(self.name)
         g = QLinearGradient(x2, 0, x2 + w2, 0)
-        g.setColorAt(0, QColor(PINK_HOT))
-        g.setColorAt(1, QColor(AMBER))
+        g.setColorAt(0, QColor(CC_A))
+        g.setColorAt(1, QColor(CC_B))
         path = QPainterPath()
         path.addText(QPointF(x2, base), big, self.name)
         p.fillPath(path, g)
